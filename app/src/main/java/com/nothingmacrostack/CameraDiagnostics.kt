@@ -1,0 +1,63 @@
+package com.nothingmacrostack
+
+import android.content.Context
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.util.Size
+
+data class CameraReport(
+    val id: String,
+    val facing: String,
+    val hardwareLevel: String,
+    val pixelArray: String,
+    val minimumFocusDistance: Float?,
+    val manualSensor: Boolean,
+    val rawCapability: Boolean,
+    val jpegSizes: List<Size>,
+    val rawSizes: List<Size>,
+    val focalLengths: List<Float>
+)
+
+object CameraDiagnostics {
+    fun inspect(context: Context): List<CameraReport> {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        return manager.cameraIdList.mapNotNull { id ->
+            runCatching {
+                val c = manager.getCameraCharacteristics(id)
+                val facing = when (c.get(CameraCharacteristics.LENS_FACING)) {
+                    CameraCharacteristics.LENS_FACING_BACK -> "Back"
+                    CameraCharacteristics.LENS_FACING_FRONT -> "Front"
+                    CameraCharacteristics.LENS_FACING_EXTERNAL -> "External"
+                    else -> "Unknown"
+                }
+                val level = when (c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "Legacy"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "Limited"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "Full"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "Level 3"
+                    CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "External"
+                    else -> "Unknown"
+                }
+                val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+                val raw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                CameraReport(
+                    id = id,
+                    facing = facing,
+                    hardwareLevel = level,
+                    pixelArray = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                        ?.let { "${it.width} × ${it.height}" } ?: "Not reported",
+                    minimumFocusDistance = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE),
+                    manualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
+                    rawCapability = raw,
+                    jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                        .sortedByDescending { it.width.toLong() * it.height },
+                    rawSizes = if (raw) map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+                        .sortedByDescending { it.width.toLong() * it.height } else emptyList(),
+                    focalLengths = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty()
+                )
+            }.getOrNull()
+        }
+    }
+}
