@@ -63,7 +63,7 @@ class MainActivity : ComponentActivity() {
                             val rearReport = reports.firstOrNull { it.facing == "Back" }
                             val maxFocus = rearReport?.minimumFocusDistance ?: 0f
                             val focusValue = remember { mutableFloatStateOf(maxFocus) }
-                            val previewView = remember { FocusCameraView(this@MainActivity) }
+                            val previewView = remember { FocusCameraView(this@MainActivity) }\n                            val bracketStatus = remember { mutableStateOf("No focus bracket captured yet.") }
 
                             if (rearReport == null) {
                                 Text("No rear camera was reported by Android.")
@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity() {
                                             valueRange = 0f..maxFocus.coerceAtLeast(0.01f),
                                             enabled = maxFocus > 0f
                                         )
-                                        Text("0 = far focus • ${"%.1f".format(maxFocus)} = closest reported focus")
+                                        Text("0 = far focus • ${"%.1f".format(maxFocus)} = closest reported focus")\n                                        Button(\n                                            onClick = { previewView.captureFocusBracket(maxFocus, 5) { message -> bracketStatus.value = message } },\n                                            enabled = maxFocus > 0f,\n                                            modifier = Modifier.fillMaxWidth()\n                                        ) { Text("Capture 5 focus frames") }\n                                        Text(bracketStatus.value, style = MaterialTheme.typography.bodySmall)
                                     }
                                 }
                             }
