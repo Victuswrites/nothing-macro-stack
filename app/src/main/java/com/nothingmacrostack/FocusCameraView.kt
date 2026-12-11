@@ -12,6 +12,7 @@ import android.hardware.camera2.CaptureRequest
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
+import android.view.TextureView.SurfaceTextureListener
 import android.view.TextureView
 import androidx.core.content.ContextCompat
 
