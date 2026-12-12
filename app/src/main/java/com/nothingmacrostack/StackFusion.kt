@@ -148,19 +148,8 @@ object StackFusion {
         }
     }
 
-    private fun decodeProxy(context: Context, uri: Uri, maxSide: Int): Bitmap? {
-        val resolver = context.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (max(bounds.outWidth / sample, bounds.outHeight / sample) > maxSide) sample *= 2
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-    }
+    private fun decodeProxy(context: Context, uri: Uri, maxSide: Int): Bitmap? =
+        PhotoDecoder.decode(context, uri, maxSide)
 
     private fun alignTranslation(reference: Bitmap, candidate: Bitmap): Bitmap {
         if (reference.width != candidate.width || reference.height != candidate.height) return candidate
