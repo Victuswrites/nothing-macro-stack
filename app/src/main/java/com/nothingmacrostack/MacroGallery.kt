@@ -47,7 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private data class GalleryPhoto(val uri: Uri, val name: String, val date: Long)
+private data class GalleryPhoto(val uri: Uri, val name: String, val date: Long, val project: String)
 
 @Composable
 fun MacroGallery(context: Context) {
@@ -102,7 +102,9 @@ fun MacroGallery(context: Context) {
                     busy = true
                     message = "ANALYSING SHARPNESS · KEEP ORIGINALS SAFE"
                     scope.launch {
-                        val result = StackFusion.fuse(context, photos.filterNot { it.name.startsWith("NMS_STACKED_") }.take(20).map { it.uri })
+                        val project = photos.firstOrNull { it.project != "Exports" }?.project
+                        val sourceFrames = photos.filter { it.project == project && !it.name.startsWith("NMS_STACKED_") }.sortedBy { it.name }
+                        val result = StackFusion.fuse(context, sourceFrames.take(20).map { it.uri })
                         busy = false
                         result.onSuccess {
                             message = "STACKED ${it.frameCount} FRAMES · ${it.width} × ${it.height}"
@@ -133,8 +135,9 @@ private fun loadMacroPhotos(context: Context): List<GalleryPhoto> {
         while (cursor.moveToNext()) {
             val path = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
             if (path.contains("Pictures/NothingMacroStack", ignoreCase = true)) {
+                val project = path.substringAfter("NothingMacroStack/", "").trimEnd('/')
                 val id = cursor.getLong(idCol)
-                result += GalleryPhoto(ContentUris.withAppendedId(collection, id), cursor.getString(nameCol) ?: "Macro image", cursor.getLong(dateCol))
+                result += GalleryPhoto(ContentUris.withAppendedId(collection, id), cursor.getString(nameCol) ?: "Macro image", cursor.getLong(dateCol), project.ifBlank { "Legacy" })
             }
         }
     }
