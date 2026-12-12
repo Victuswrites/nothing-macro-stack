@@ -148,12 +148,5 @@ private fun loadMacroPhotos(context: Context): List<GalleryPhoto> {
     return result
 }
 
-private fun loadBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? = runCatching {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
-    var sample = 1
-    while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > maxSide) sample *= 2
-    context.contentResolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-    }
-}.getOrNull()
+private fun loadBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? =
+    PhotoDecoder.decode(context, uri, maxSide)
