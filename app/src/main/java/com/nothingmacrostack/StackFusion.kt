@@ -29,11 +29,19 @@ object StackFusion {
         withContext(Dispatchers.IO) {
             runCatching {
                 require(sources.size >= 2) { "A focus stack needs at least two frames." }
-                val decoded = sources.mapNotNull { decodeProxy(context, it, 1440) }
+                val decoded = sources.mapNotNull { decodeProxy(context, it, 1024) }
                 require(decoded.size >= 2) { "Could not read at least two source frames." }
                 val width = decoded.minOf { it.width }
                 val height = decoded.minOf { it.height }
-                val frames = decoded.map { centerCrop(it, width, height) }
+                val normalized = decoded.map { centerCrop(it, width, height) }
+                // Register small camera shifts before sharpness analysis. This is a bounded
+                // translation-only alignment; it cannot fully correct focus breathing.
+                val frames = normalized.mapIndexed { index, bitmap ->
+                    if (index == 0) bitmap else alignTranslation(normalized[0], bitmap)
+                }
+                normalized.forEachIndexed { index, bitmap ->
+                    if (index > 0 && bitmap !== frames[index] && !bitmap.isRecycled) bitmap.recycle()
+                }
                 val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 val pixels = frames.map { bitmap -> IntArray(width * height).also { bitmap.getPixels(it, 0, width, 0, 0, width, height) } }
                 val out = IntArray(width * height)
@@ -76,7 +84,7 @@ object StackFusion {
                     check(output.compress(Bitmap.CompressFormat.JPEG, 95, it)) { "Could not encode the fused image." }
                 } ?: error("Could not write the output image.")
                 frames.forEach { if (it !== output) it.recycle() }
-                decoded.forEach { if (it !in frames) it.recycle() }
+                decoded.forEach { if (it !in frames && !it.isRecycled) it.recycle() }
                 output.recycle()
                 FusionResult(uri, width, height, frames.size)
             }
@@ -90,6 +98,52 @@ object StackFusion {
         while (max(bounds.outWidth / sample, bounds.outHeight / sample) > maxSide) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 }
         return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+    }
+
+    private fun alignTranslation(reference: Bitmap, candidate: Bitmap): Bitmap {
+        if (reference.width != candidate.width || reference.height != candidate.height) return candidate
+        val width = reference.width
+        val height = reference.height
+        val margin = 18
+        val stride = max(8, max(width, height) / 90)
+        var bestX = 0
+        var bestY = 0
+        var bestScore = Double.MAX_VALUE
+        // Sparse luminance SAD search is deliberately small to bound on-device work.
+        for (dy in -12..12 step 2) {
+            for (dx in -12..12 step 2) {
+                var score = 0.0
+                var samples = 0
+                var y = margin
+                while (y < height - margin) {
+                    var x = margin
+                    while (x < width - margin) {
+                        val a = reference.getPixel(x, y)
+                        val b = candidate.getPixel(x + dx, y + dy)
+                        val la = ((a shr 16 and 255) * 3 + (a shr 8 and 255) * 6 + (a and 255)).toInt()
+                        val lb = ((b shr 16 and 255) * 3 + (b shr 8 and 255) * 6 + (b and 255)).toInt()
+                        score += abs(la - lb)
+                        samples++
+                        x += stride
+                    }
+                    y += stride
+                }
+                if (samples > 0) {
+                    score /= samples
+                    if (score < bestScore) {
+                        bestScore = score
+                        bestX = dx
+                        bestY = dy
+                    }
+                }
+            }
+        }
+        if (bestX == 0 && bestY == 0) return candidate
+        val aligned = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(aligned)
+        canvas.drawBitmap(reference, 0f, 0f, Paint())
+        canvas.drawBitmap(candidate, -bestX.toFloat(), -bestY.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
+        return aligned
     }
 
     private fun centerCrop(source: Bitmap, width: Int, height: Int): Bitmap {
