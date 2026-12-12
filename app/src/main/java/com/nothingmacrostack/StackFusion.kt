@@ -77,7 +77,10 @@ object StackFusion {
                 // An unregistered exposure is worse than a shorter, coherent stack.
                 if (t.correlation < 0.78) continue
                 val aligned = if (uri == referenceUri) g else warpGray(g, w, h, t)
-                frames.add(Frame(uri, t, focusEnergy(aligned, w, h)))
+                val field = if (uri == referenceUri) null else estimateLocal(referenceRegistration,
+                    boxBlur(aligned, w, h, max(3, proxySide / 240)), w, h, checkActive)
+                val corrected = if (field == null) aligned else warpLocal(aligned, w, h, field)
+                frames.add(Frame(uri, t, focusEnergy(corrected, w, h), field))
             } finally {
                 bitmap.recycle()
             }
@@ -155,6 +158,7 @@ object StackFusion {
                         val midMask = boxBlur(detailMask, w, h, 3)
                         val baseMask = boxBlur(detailMask, w, h, 7)
                         val transform = outputMatrix(source, f.transform, crop, w, h, outputWidth, outputHeight)
+                        val mesh = f.field?.let { createMesh(source, transform, it, crop, w, h, outputWidth, outputHeight) }
                         for (start in 0 until outputHeight step stripRows) {
                             checkActive()
                             val count = min(stripRows, outputHeight - start)
@@ -169,7 +173,9 @@ object StackFusion {
                             try {
                                 val canvas = Canvas(tile)
                                 canvas.translate(0f, -topHalo.toFloat())
-                                canvas.drawBitmap(source, transform, filterPaint)
+                                if (mesh == null) canvas.drawBitmap(source, transform, filterPaint)
+                                else canvas.drawBitmapMesh(source, MESH_DIVISIONS, MESH_DIVISIONS,
+                                    mesh, 0, null, 0, filterPaint)
                                 fuseStrip(tile, start, topHalo, count, outputWidth, outputHeight, w, h, crop,
                                     maskX, fracX, baseMask, midMask, detailMask, storage, row)
                             } finally { tile.recycle() }
@@ -312,7 +318,114 @@ object StackFusion {
     private fun channel(value: Long, shift: Int, weight: Int): Int =
         (((value ushr shift) and 65535L).toInt() + weight / 2) / weight
 
-    private data class Frame(val uri: Uri, val transform: Transform, var weights: FloatArray)
+    private const val MESH_DIVISIONS = 24
+    private data class Frame(val uri: Uri, val transform: Transform, var weights: FloatArray, val field: LocalField?)
+    private data class LocalField(val nx: Int, val ny: Int, val dx: FloatArray, val dy: FloatArray) {
+        fun at(x: Double, y: Double, w: Int, h: Int, values: FloatArray): Double {
+            val gx = (x / (w - 1) * (nx - 1)).coerceIn(0.0, nx - 1.000001)
+            val gy = (y / (h - 1) * (ny - 1)).coerceIn(0.0, ny - 1.000001)
+            val ix = gx.toInt(); val iy = gy.toInt()
+            val fx = gx - ix; val fy = gy - iy
+            val i = iy * nx + ix
+            return (values[i] * (1-fx) + values[i+1] * fx) * (1-fy) +
+                (values[i+nx] * (1-fx) + values[i+nx+1] * fx) * fy
+        }
+    }
+
+    /** Small residual motion only; reject low-texture or ambiguous patches.
+     * A zero prior and neighborhood smoothing limit local geometric distortion.
+     * Both focus masks and final RGB use the same estimated displacement field.
+     */
+    private fun estimateLocal(a: FloatArray, b: FloatArray, w: Int, h: Int,
+        checkActive: () -> Unit): LocalField? {
+        val nx = (w / 96 + 1).coerceIn(4, 16)
+        val ny = (h / 96 + 1).coerceIn(4, 16)
+        val dx = FloatArray(nx * ny)
+        val dy = FloatArray(nx * ny)
+        val confidence = FloatArray(nx * ny)
+        val radius = 25
+        val range = 4
+        for (gy in 1 until ny - 1) {
+            checkActive()
+            for (gx in 1 until nx - 1) {
+                val x = (gx.toDouble() * (w - 1) / (nx - 1)).roundToInt()
+                val y = (gy.toDouble() * (h - 1) / (ny - 1)).roundToInt()
+                if (x < radius + range || y < radius + range ||
+                    x >= w - radius - range || y >= h - radius - range) continue
+                fun score(sx: Int, sy: Int): Double {
+                    var n = 0; var sa = 0.0; var sb = 0.0
+                    var aa = 0.0; var bb = 0.0; var ab = 0.0
+                    for (yy in y-radius..y+radius step 3) for (xx in x-radius..x+radius step 3) {
+                        val p = a[yy*w+xx].toDouble(); val q = b[(yy+sy)*w+xx+sx].toDouble()
+                        n++; sa+=p; sb+=q; aa+=p*p; bb+=q*q; ab+=p*q
+                    }
+                    val va = aa-sa*sa/n; val vb = bb-sb*sb/n
+                    if (va/n < 12 || vb/n < 12) return -1.0
+                    return (ab-sa*sb/n)/sqrt(va*vb)
+                }
+                val baseline = score(0,0)
+                if (baseline < 0.65) continue
+                var best = baseline; var bx = 0; var by = 0
+                for (sy in -range..range) for (sx in -range..range) {
+                    val value = score(sx,sy) - 0.0005 * (sx*sx+sy*sy)
+                    if (value > best) { best=value; bx=sx; by=sy }
+                }
+                if (best < 0.87 || best-baseline < 0.008 || abs(bx)==range || abs(by)==range) continue
+                val i=gy*nx+gx
+                dx[i]=bx.toFloat(); dy[i]=by.toFloat(); confidence[i]=1f
+            }
+        }
+        if (confidence.none { it > 0f }) return null
+        val sx = FloatArray(dx.size); val sy = FloatArray(dy.size)
+        for (y in 1 until ny-1) for (x in 1 until nx-1) {
+            var weight=1f; var u=0f; var v=0f
+            for (j in -1..1) for (i in -1..1) {
+                val p=(y+j)*nx+x+i
+                val q=confidence[p] * if (i==0 && j==0) 4f else 1f
+                weight+=q; u+=dx[p]*q; v+=dy[p]*q
+            }
+            sx[y*nx+x]=u/weight; sy[y*nx+x]=v/weight
+        }
+        return LocalField(nx,ny,sx,sy)
+    }
+
+    private fun warpLocal(input: FloatArray, w: Int, h: Int, field: LocalField): FloatArray {
+        val out = FloatArray(input.size)
+        for (y in 0 until h) for (x in 0 until w) {
+            val u=x+field.at(x.toDouble(),y.toDouble(),w,h,field.dx)
+            val v=y+field.at(x.toDouble(),y.toDouble(),w,h,field.dy)
+            out[y*w+x]=sample(input,w,h,u,v).toFloat()
+        }
+        return out
+    }
+
+    private fun createMesh(source: Bitmap, transform: Matrix, field: LocalField, crop: Crop,
+        w: Int, h: Int, outW: Int, outH: Int): FloatArray {
+        val n=MESH_DIVISIONS
+        val verts=FloatArray((n+1)*(n+1)*2)
+        for (y in 0..n) for (x in 0..n) {
+            val i=(y*(n+1)+x)*2
+            verts[i]=source.width.toFloat()*x/n
+            verts[i+1]=source.height.toFloat()*y/n
+        }
+        transform.mapPoints(verts)
+        val sx=outW.toDouble()/crop.width
+        val sy=outH.toDouble()/crop.height
+        for (i in verts.indices step 2) {
+            val px=crop.left+verts[i]/sx
+            val py=crop.top+verts[i+1]/sy
+            // Invert the small smooth reference->aligned displacement by
+            // fixed-point iteration, rather than applying the opposite warp twice.
+            var x=px; var y=py
+            repeat(3) {
+                x=px-field.at(x,y,w,h,field.dx)
+                y=py-field.at(x,y,w,h,field.dy)
+            }
+            verts[i]=((x-crop.left)*sx).toFloat()
+            verts[i+1]=((y-crop.top)*sy).toFloat()
+        }
+        return verts
+    }
     private data class Transform(val scale: Double = 1.0, val dx: Double = 0.0,
         val dy: Double = 0.0, val angle: Double = 0.0, val correlation: Double = 1.0)
     private data class Crop(val left: Int, val top: Int, val width: Int, val height: Int)
