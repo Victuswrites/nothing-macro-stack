@@ -219,6 +219,7 @@ class MainActivity : ComponentActivity() {
                                                 DiagnosticLine("Physical camera IDs", report.physicalCameraIds.joinToString().ifBlank { "Not exposed" })
                                                 DiagnosticLine("RAW capture", if (report.rawCapability) "SUPPORTED" else "NOT REPORTED")
                                                 DiagnosticLine("Largest JPEG", report.jpegSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Not reported")
+                                                DiagnosticLine("High-resolution JPEG modes", report.highResolutionJpegSizes.joinToString { it.width.toString() + "×" + it.height }.ifBlank { "None exposed" })
                                                 DiagnosticLine("Largest RAW", report.rawSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Unavailable")
                                                 DiagnosticLine("Focal lengths", report.focalLengths.joinToString())
                                             }
