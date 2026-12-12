@@ -25,7 +25,8 @@ data class FusionResult(val uri: Uri, val width: Int, val height: Int, val frame
  * derived from the available heap rather than a fixed 2048-pixel limit.
  */
 object StackFusion {
-    private const val PROXY_SIDE = 896
+    private const val MIN_PROXY_SIDE = 640
+    private const val MAX_PROXY_SIDE = 1536
     private const val MAX_FRAMES = 64
     private const val RESERVE_BYTES = 40L * 1024 * 1024
     private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -47,22 +48,28 @@ object StackFusion {
         require(sources.size in 2..MAX_FRAMES) { "Choose 2 to $MAX_FRAMES frames." }
         // The midpoint minimizes the worst breathing displacement across a bracket.
         val referenceUri = sources[sources.size / 2]
-        val reference = decode(context, referenceUri, PROXY_SIDE)
+        val rt = Runtime.getRuntime()
+        val heap = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
+        // Reserve most of the heap for the color pass. Scale focus analysis
+        // according to both bracket size and device memory.
+        val proxyBudget = (heap * 0.22 / (4.0 * (sources.size + 12))).coerceAtLeast(1.0)
+        val proxySide = sqrt(proxyBudget).toInt().coerceIn(MIN_PROXY_SIDE, MAX_PROXY_SIDE)
+        val reference = decode(context, referenceUri, proxySide)
             ?: error("Could not decode the reference photograph.")
         val w = reference.width
         val h = reference.height
         require(w >= 64 && h >= 64) { "Photographs are too small." }
         val referenceGray = try { gray(reference, w, h) } finally { reference.recycle() }
-        val referenceRegistration = boxBlur(referenceGray, w, h, 3)
+        val referenceRegistration = boxBlur(referenceGray, w, h, max(3, proxySide / 240))
         val frames = ArrayList<Frame>()
         for (uri in sources) {
             checkActive()
-            val bitmap = decode(context, uri, PROXY_SIDE) ?: continue
+            val bitmap = decode(context, uri, proxySide) ?: continue
             try {
                 if (abs(bitmap.width.toDouble() / bitmap.height - w.toDouble() / h) > 0.02) continue
                 val g = if (uri == referenceUri) referenceGray else gray(bitmap, w, h)
                 val t = if (uri == referenceUri) Transform() else
-                    register(referenceRegistration, boxBlur(g, w, h, 3), w, h)
+                    register(referenceRegistration, boxBlur(g, w, h, max(3, proxySide / 240)), w, h)
                 // An unregistered exposure is worse than a shorter, coherent stack.
                 if (t.correlation < 0.78) continue
                 val aligned = if (uri == referenceUri) g else warpGray(g, w, h, t)
@@ -85,22 +92,22 @@ object StackFusion {
             var total = 0f
             for (f in frames) {
                 val ratio = if (best > 0.001f) f.weights[i] / best else 1f
-                val a = ((ratio - 0.64f) / 0.36f).coerceIn(0f, 1f)
+                val a = ((ratio - 0.72f) / 0.28f).coerceIn(0f, 1f)
                 val a2 = a * a
-                val weight = a2 * a2
+                val weight = a2 * a2 * a2
                 f.weights[i] = weight
                 total += weight
             }
             if (total <= 0f) total = 1f
             for (f in frames) f.weights[i] /= total
         }
-        for (f in frames) f.weights = boxBlur(f.weights, w, h, 2)
+        for (f in frames) f.weights = boxBlur(f.weights, w, h, 1)
 
         val runtime = Runtime.getRuntime()
         val available = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory()) - RESERVE_BYTES
-        // Packed accumulator (8 B/pixel), decoded and warped bitmaps (8 B/pixel),
-        // plus decoder scratch space, final bitmap, and a conservative reserve.
-        val budgetPixels = (available / 24L).coerceAtLeast(250_000L)
+        // Two packed accumulators (16 B/pixel), decoded and warped bitmaps,
+        // temporary color buffers, decoder scratch and final output.
+        val budgetPixels = (available / 32L).coerceAtLeast(250_000L)
         val maxSide = sqrt(budgetPixels.toDouble() * max(w.toDouble() / h, h.toDouble() / w))
             .toInt().coerceIn(512, 10000)
         val sizing = decode(context, referenceUri, maxSide) ?: error("Could not decode output resolution.")
@@ -112,7 +119,8 @@ object StackFusion {
         } finally {
             sizing.recycle()
         }
-        val packed = LongArray(Math.multiplyExact(outputWidth, outputHeight))
+        val basePacked = LongArray(Math.multiplyExact(outputWidth, outputHeight))
+        val detailPacked = LongArray(basePacked.size)
         val row = IntArray(outputWidth)
         val maskX = IntArray(outputWidth)
         val fracX = FloatArray(outputWidth)
@@ -139,7 +147,33 @@ object StackFusion {
                 source.recycle()
             }
             try {
-                val mask = f.weights
+                val detailMask = f.weights
+                val baseMask = boxBlur(detailMask, w, h, 3)
+                // Two-band fusion: a 5x5 binomial low-pass for color/base,
+                // plus a signed residual for fine detail. The wider base
+                // ownership removes seams, while the narrower detail mask
+                // avoids averaging sharp texture with out-of-focus texture.
+                val kernel = intArrayOf(1, 4, 6, 4, 1)
+                val ring = Array(5) { IntArray(outputWidth * 3) }
+                val sourceRow = IntArray(outputWidth)
+                fun horizontalBlur(sy: Int, dest: IntArray) {
+                    aligned.getPixels(sourceRow, 0, outputWidth, 0, sy.coerceIn(0, outputHeight - 1), outputWidth, 1)
+                    for (x in 0 until outputWidth) {
+                        var rr = 0; var gg = 0; var bb = 0
+                        for (k in -2..2) {
+                            val p = sourceRow[(x + k).coerceIn(0, outputWidth - 1)]
+                            val v = kernel[k + 2]
+                            rr += ((p ushr 16) and 255) * v
+                            gg += ((p ushr 8) and 255) * v
+                            bb += (p and 255) * v
+                        }
+                        dest[x * 3] = rr
+                        dest[x * 3 + 1] = gg
+                        dest[x * 3 + 2] = bb
+                    }
+                }
+                for (k in 0..4) horizontalBlur(k - 2, ring[k])
+                var first = 0
                 for (y in 0 until outputHeight) {
                     if (y % 64 == 0) checkActive()
                     aligned.getPixels(row, 0, outputWidth, 0, y, outputWidth, 1)
@@ -152,18 +186,33 @@ object StackFusion {
                     for (x in 0 until outputWidth) {
                         val ix = maskX[x]
                         val fx = fracX[x]
-                        val a = mask[top + ix] * (1f - fx) + mask[top + ix + 1] * fx
-                        val b = mask[bottom + ix] * (1f - fx) + mask[bottom + ix + 1] * fx
-                        // 128 total nominal units; rounding error across at most
-                        // 64 frames cannot overflow any of the 16-bit channels.
-                        val weight = ((a * (1f - fy) + b * fy) * 128f).roundToInt()
-                        if (weight <= 0) continue
-                        val p = row[x]
-                        val r = ((p ushr 16) and 255) * weight
-                        val g = ((p ushr 8) and 255) * weight
-                        val bl = (p and 255) * weight
-                        packed[offset + x] += (weight.toLong() shl 48) or
-                            (r.toLong() shl 32) or (g.toLong() shl 16) or bl.toLong()
+                        val bw = quantizedWeight(baseMask, top, bottom, ix, fx, fy)
+                        val dw = quantizedWeight(detailMask, top, bottom, ix, fx, fy)
+                        if (bw == 0 && dw == 0) continue
+                        var lr = 0; var lg = 0; var lb = 0
+                        for (k in 0..4) {
+                            val v = ring[(first + k) % 5]
+                            val weight = kernel[k]
+                            lr += v[x * 3] * weight
+                            lg += v[x * 3 + 1] * weight
+                            lb += v[x * 3 + 2] * weight
+                        }
+                        lr = (lr + 128) / 256
+                        lg = (lg + 128) / 256
+                        lb = (lb + 128) / 256
+                        if (bw > 0) basePacked[offset + x] += pack(bw, lr, lg, lb)
+                        if (dw > 0) {
+                            val p = row[x]
+                            // Signed detail is biased by 255 for unsigned packing.
+                            detailPacked[offset + x] += pack(dw,
+                                ((p ushr 16) and 255) - lr + 255,
+                                ((p ushr 8) and 255) - lg + 255,
+                                (p and 255) - lb + 255)
+                        }
+                    }
+                    if (y + 1 < outputHeight) {
+                        horizontalBlur(y + 3, ring[first])
+                        first = (first + 1) % 5
                     }
                 }
                 used++
@@ -176,12 +225,15 @@ object StackFusion {
             for (y in 0 until outputHeight) {
                 if (y % 64 == 0) checkActive()
                 for (x in 0 until outputWidth) {
-                    val p = packed[y * outputWidth + x]
-                    val weight = (p ushr 48).toInt()
-                    check(weight > 0) { "An output pixel has no contributing source." }
-                    val r = (((p ushr 32) and 65535L).toInt() + weight / 2) / weight
-                    val g = (((p ushr 16) and 65535L).toInt() + weight / 2) / weight
-                    val b = ((p and 65535L).toInt() + weight / 2) / weight
+                    val i = y * outputWidth + x
+                    val base = basePacked[i]
+                    val detail = detailPacked[i]
+                    val bw = (base ushr 48).toInt()
+                    val dw = (detail ushr 48).toInt()
+                    check(bw > 0 && dw > 0) { "An output pixel has no contributing source." }
+                    val r = (channel(base, 32, bw) + channel(detail, 32, dw) - 255).coerceIn(0, 255)
+                    val g = (channel(base, 16, bw) + channel(detail, 16, dw) - 255).coerceIn(0, 255)
+                    val b = (channel(base, 0, bw) + channel(detail, 0, dw) - 255).coerceIn(0, 255)
                     row[x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
                 }
                 output.setPixels(row, 0, outputWidth, 0, y, outputWidth, 1)
@@ -192,6 +244,22 @@ object StackFusion {
             output.recycle()
         }
     }
+
+    // Each normalized mask totals 64 nominal units. With at most 64
+    // frames, rounding adds at most 32 units; 96 * 510 fits in 16 bits.
+    private fun quantizedWeight(mask: FloatArray, top: Int, bottom: Int, ix: Int,
+        fx: Float, fy: Float): Int {
+        val a = mask[top + ix] * (1f - fx) + mask[top + ix + 1] * fx
+        val b = mask[bottom + ix] * (1f - fx) + mask[bottom + ix + 1] * fx
+        return ((a * (1f - fy) + b * fy) * 64f).roundToInt().coerceIn(0, 64)
+    }
+
+    private fun pack(weight: Int, r: Int, g: Int, b: Int): Long =
+        (weight.toLong() shl 48) or ((r * weight).toLong() shl 32) or
+            ((g * weight).toLong() shl 16) or (b * weight).toLong()
+
+    private fun channel(value: Long, shift: Int, weight: Int): Int =
+        (((value ushr shift) and 65535L).toInt() + weight / 2) / weight
 
     private data class Frame(val uri: Uri, val transform: Transform, var weights: FloatArray)
     private data class Transform(val scale: Double = 1.0, val dx: Double = 0.0,
@@ -346,19 +414,25 @@ object StackFusion {
     }
 
     private fun focusEnergy(gray: FloatArray, w: Int, h: Int): FloatArray {
-        // Mild prefiltering suppresses sensor noise; gradient magnitude is
-        // less sensitive to single-pixel noise than a second derivative.
+        // Combine band-pass contrast with first-derivative energy.
+        // A local denoising prefilter avoids rewarding isolated JPEG noise,
+        // while the fine term preserves genuine small texture.
         val smooth = boxBlur(gray, w, h, 1)
+        val broad = boxBlur(smooth, w, h, 2)
         val energy = FloatArray(gray.size)
         for (y in 2 until h - 2) for (x in 2 until w - 2) {
             val i = y * w + x
             val dx = smooth[i + 1] - smooth[i - 1]
             val dy = smooth[i + w] - smooth[i - w]
-            val dx2 = smooth[i + 2] - smooth[i - 2]
-            val dy2 = smooth[i + 2 * w] - smooth[i - 2 * w]
-            energy[i] = sqrt(dx * dx + dy * dy) + 0.35f * sqrt(dx2 * dx2 + dy2 * dy2)
+            val lap = abs(2f * smooth[i] - smooth[i - 1] - smooth[i + 1]) +
+                abs(2f * smooth[i] - smooth[i - w] - smooth[i + w])
+            val band = abs(smooth[i] - broad[i])
+            energy[i] = 0.55f * sqrt(dx * dx + dy * dy) + 1.2f * lap + 1.5f * band
         }
-        return boxBlur(energy, w, h, 5)
+        val fine = boxBlur(energy, w, h, 3)
+        val context = boxBlur(energy, w, h, 8)
+        for (i in energy.indices) fine[i] = 0.72f * fine[i] + 0.28f * context[i]
+        return fine
     }
 
     private fun commonCrop(transforms: List<Transform>, w: Int, h: Int): Crop {
