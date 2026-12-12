@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.os.Build
 import android.util.Size
 
 data class CameraReport(
@@ -11,9 +12,17 @@ data class CameraReport(
     val facing: String,
     val hardwareLevel: String,
     val pixelArray: String,
+    val physicalSize: String,
+    val activeArray: String,
     val minimumFocusDistance: Float?,
+    val focusCalibration: String,
     val manualSensor: Boolean,
     val rawCapability: Boolean,
+    val logicalMultiCamera: Boolean,
+    val physicalCameraIds: List<String>,
+    val afModes: List<Int>,
+    val exposureTimeRange: String,
+    val sensitivityRange: String,
     val jpegSizes: List<Size>,
     val rawSizes: List<Size>,
     val focalLengths: List<Float>
@@ -41,16 +50,32 @@ object CameraDiagnostics {
                 }
                 val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
                 val raw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                val logical = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
                 val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val calibration = when (c.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)) {
+                    CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED -> "Calibrated"
+                    CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE -> "Approximate"
+                    CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED -> "Uncalibrated"
+                    else -> "Not reported"
+                }
                 CameraReport(
                     id = id,
                     facing = facing,
                     hardwareLevel = level,
                     pixelArray = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-                        ?.let { "${it.width} × ${it.height}" } ?: "Not reported",
+                        ?.let { it.width.toString() + " × " + it.height } ?: "Not reported",
+                    physicalSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                        ?.let { String.format(java.util.Locale.US, "%.2f × %.2f mm", it.width, it.height) } ?: "Not reported",
+                    activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.toString() ?: "Not reported",
                     minimumFocusDistance = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE),
+                    focusCalibration = calibration,
                     manualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR),
                     rawCapability = raw,
+                    logicalMultiCamera = logical,
+                    physicalCameraIds = if (Build.VERSION.SDK_INT >= 28) c.physicalCameraIds.toList() else emptyList(),
+                    afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty(),
+                    exposureTimeRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.toString() ?: "Not reported",
+                    sensitivityRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.toString() ?: "Not reported",
                     jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
                         .sortedByDescending { it.width.toLong() * it.height },
                     rawSizes = if (raw) map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
