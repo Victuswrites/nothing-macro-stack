@@ -76,7 +76,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             post { onStatus("Manual focus is unavailable on this camera.") }
             return
         }
-        if (frameCount !in 3..40) {
+        if (frameCount != 0 && frameCount !in 3..40) {
             post { onStatus("Choose between 3 and 40 frames.") }
             return
         }
@@ -94,21 +94,41 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             }
             captureInProgress = true
             activeCapture = onStatus
-            activeTotal = frameCount
+            val optical = try {
+                if (frameCount == 0) {
+                    val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                    val chars = manager.getCameraCharacteristics(requestedCameraId)
+                    val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.maxOrNull()
+                    val aperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.minOrNull()
+                    val physicalWidth = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
+                    val imageWidth = jpegMode?.size?.let { maxOf(it.width, it.height) }
+                    val pitch = if (physicalWidth != null && imageWidth != null) physicalWidth / imageWidth else null
+                    FocusStackPlan.opticalPlan(farFocusDistance, nearFocusDistance, focal, aperture, pitch)
+                } else null
+            } catch (e: Exception) {
+                abortCapture(e.message ?: "Could not calculate focus spacing.")
+                return@post
+            }
+            activeTotal = optical?.frameCount ?: frameCount
             activeMaxFocus = maxFocusDistance
-            activeFocusSteps = try { FocusStackPlan.generateRange(maxFocusDistance, frameCount, farFocusDistance, nearFocusDistance) } catch (e: IllegalArgumentException) {
+            activeFocusSteps = try { FocusStackPlan.generateRange(maxFocusDistance, activeTotal, farFocusDistance, nearFocusDistance) } catch (e: IllegalArgumentException) {
                 captureInProgress = false
                 activeCapture = null
                 post { onStatus(e.message ?: "Invalid focus sequence.") }
                 return@post
             }
-            activeFocusTolerance = ((nearFocusDistance - farFocusDistance) / (frameCount - 1) * 0.42f).coerceIn(0.005f, 0.12f)
+            activeFocusTolerance = ((nearFocusDistance - farFocusDistance) / (activeTotal - 1) * 0.42f).coerceIn(0.005f, 0.12f)
             lastReportedFocus = null
             activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             pendingFrames.clear()
             val mode = jpegMode
             val resolution = mode?.size?.let { String.format(Locale.US, "%.1f MP", it.width.toLong() * it.height / 1e6) } ?: "unknown resolution"
-            post { onStatus("Metering and locking · " + resolution + " · " + frameCount + " frames") }
+            val warning = when {
+                optical?.requiredFrames == null && optical != null -> " · optics unavailable; dense fallback"
+                optical?.limited == true -> " · spacing limited; narrow focus range for more overlap"
+                else -> ""
+            }
+            post { onStatus("Metering and locking · " + resolution + " · " + activeTotal + " frames" + warning) }
             meterAndLock(activeSession, device, reader)
         }
     }
