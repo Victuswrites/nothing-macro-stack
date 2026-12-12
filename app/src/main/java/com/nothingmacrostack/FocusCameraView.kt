@@ -52,6 +52,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var activeTotal = 0
     private var activeMaxFocus = 0f
     private var lastReportedFocus: Float? = null
+    private var jpegOrientation = 0
     private val pendingFrames = ArrayDeque<PendingFrame>()
 
     init { surfaceTextureListener = this }
@@ -136,7 +137,6 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     }
                 }
             }, handler)
-            // Never label a requested focus step as successful if the HAL does not report it.
             handler?.postAtTime({
                 if (captureInProgress && !triggered) {
                     triggered = true
@@ -165,7 +165,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.JPEG_ORIENTATION, 0)
+                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
             }.build()
             pendingFrames.addLast(PendingFrame(stackId, index + 1))
             val callback = activeCapture
@@ -255,8 +255,28 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val characteristics = manager.getCameraCharacteristics(requestedCameraId)
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val jpegSize = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)
-            ?.maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+        val normalSizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+        val highResolutionSizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            map?.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+        } else emptyList()
+        val jpegSize = (normalSizes + highResolutionSizes).distinctBy { "${it.width}x${it.height}" }
+            .maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+
+        val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val rotation = display?.rotation ?: Surface.ROTATION_0
+        val deviceDegrees = when (rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val facing = characteristics.get(CameraCharacteristics.LENS_FACING)
+        jpegOrientation = if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (sensorOrientation - deviceDegrees + 360) % 360
+        } else {
+            (sensorOrientation + deviceDegrees) % 360
+        }
+
         texture.setDefaultBufferSize(if (width > 0) width else 1080, if (height > 0) height else 1440)
         val preview = Surface(texture)
         previewSurface = preview
