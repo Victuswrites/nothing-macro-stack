@@ -51,6 +51,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var activeStackId: String? = null
     private var activeTotal = 0
     private var activeMaxFocus = 0f
+    private var activeFocusSteps: List<Float> = emptyList()
     private var lastReportedFocus: Float? = null
     private var jpegOrientation = 0
     private var aeLockAvailable = false
@@ -89,6 +90,12 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             activeCapture = onStatus
             activeTotal = frameCount
             activeMaxFocus = maxFocusDistance
+            activeFocusSteps = try { FocusStackPlan.generate(maxFocusDistance, frameCount) } catch (e: IllegalArgumentException) {
+                captureInProgress = false
+                activeCapture = null
+                post { onStatus(e.message ?: "Invalid focus sequence.") }
+                return@post
+            }
             lastReportedFocus = null
             activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             pendingFrames.clear()
@@ -104,13 +111,15 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             captureInProgress = false
             val callback = activeCapture
             activeCapture = null
+            activeFocusSteps = emptyList()
             setCaptureLocks(false)
             callback?.let { post { it("Complete: " + activeTotal + " JPEG frames saved in Pictures/NothingMacroStack.") } }
             return
         }
 
         val stackId = activeStackId ?: return abortCapture("Capture project was lost.")
-        val requestedDistance = activeMaxFocus * index.toFloat() / (activeTotal - 1).toFloat()
+        val requestedDistance = activeFocusSteps.getOrNull(index)
+            ?: return abortCapture("Focus sequence is incomplete. Earlier frames are preserved.")
         try {
             val builder = previewRequest ?: return abortCapture("Preview request is unavailable.")
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
@@ -407,6 +416,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         captureInProgress = false
         setCaptureLocks(false)
         pendingFrames.clear()
+        activeFocusSteps = emptyList()
         val callback = activeCapture
         activeCapture = null
         callback?.let { post { it(message) } }
