@@ -267,8 +267,10 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         val highResolutionSizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             map?.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
         } else emptyList()
-        val jpegSize = (normalSizes + highResolutionSizes).distinctBy { "${it.width}x${it.height}" }
-            .maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+        val candidates = (highResolutionSizes + normalSizes)
+            .distinctBy { "${it.width}x${it.height}" }
+            .sortedByDescending { it.width.toLong() * it.height }
+            .ifEmpty { listOf(Size(1920, 1080)) }
 
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         val rotation = display?.rotation ?: Surface.ROTATION_0
@@ -288,32 +290,76 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         texture.setDefaultBufferSize(if (width > 0) width else 1080, if (height > 0) height else 1440)
         val preview = Surface(texture)
         previewSurface = preview
-        val reader = ImageReader.newInstance(jpegSize.width, jpegSize.height, android.graphics.ImageFormat.JPEG, 2)
-        imageReader = reader
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+        builder.addTarget(preview)
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        previewRequest = builder
+        configureSessionForSize(device, preview, candidates, 0)
+    }
+
+    /**
+     * Some camera HALs advertise high-resolution JPEG modes but cannot
+     * configure them alongside a live preview. Try the largest mode first,
+     * then fall back through the advertised sizes instead of losing preview.
+     */
+    private fun configureSessionForSize(
+        device: CameraDevice,
+        preview: Surface,
+        candidates: List<Size>,
+        index: Int
+    ) {
+        if (camera !== device) return
+        val size = candidates.getOrNull(index) ?: run {
+            preview.release()
+            previewSurface = null
+            abortCapture("No advertised JPEG size could be configured with the live preview.")
+            return
+        }
+        val reader = try {
+            ImageReader.newInstance(size.width, size.height, android.graphics.ImageFormat.JPEG, 2)
+        } catch (e: Exception) {
+            configureSessionForSize(device, preview, candidates, index + 1)
+            return
+        }
         reader.setOnImageAvailableListener({ source -> onJpegAvailable(source) }, handler)
         try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-            builder.addTarget(preview)
-            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            previewRequest = builder
             device.createCaptureSession(listOf(preview, reader.surface), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
-                    if (camera !== device) { configured.close(); return }
+                    if (camera !== device) {
+                        configured.close()
+                        reader.close()
+                        return
+                    }
+                    session?.close()
+                    imageReader?.close()
                     session = configured
+                    imageReader = reader
                     updatePreview()
                 }
+
                 override fun onConfigureFailed(failed: CameraCaptureSession) {
+                    failed.close()
                     reader.close()
-                    preview.release()
-                    abortCapture("Camera session failed at " + jpegSize.width + "×" + jpegSize.height + ".")
+                    if (index + 1 < candidates.size) {
+                        configureSessionForSize(device, preview, candidates, index + 1)
+                    } else {
+                        preview.release()
+                        previewSurface = null
+                        abortCapture("Camera could not configure any advertised JPEG output size.")
+                    }
                 }
             }, handler)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             reader.close()
-            preview.release()
-            abortCapture("Could not configure camera output: " + (e.message ?: "unsupported stream size"))
+            if (index + 1 < candidates.size) {
+                configureSessionForSize(device, preview, candidates, index + 1)
+            } else {
+                preview.release()
+                previewSurface = null
+                abortCapture("Camera could not configure any advertised JPEG output size.")
+            }
         }
     }
 
