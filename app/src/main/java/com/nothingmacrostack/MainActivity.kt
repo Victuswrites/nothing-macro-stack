@@ -195,10 +195,8 @@ class MainActivity : ComponentActivity() {
                                     Text(bracketStatus.value, color = Muted, fontSize = 10.sp, fontFamily = DotFont)
                                 }
                                 1 -> {
-                                    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        InfoPanel("LOCAL STORAGE", "Captured source frames are saved in Pictures / NothingMacroStack.")
-                                        InfoPanel("STACK OUTPUT", "Focus fusion is not included in this build yet. The app currently saves the individual JPEG frames.")
-                                        InfoPanel("NON-DESTRUCTIVE", "Original captured frames remain in your phone's photo storage.")
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        MacroGallery(this@MainActivity)
                                     }
                                 }
                                 else -> {
