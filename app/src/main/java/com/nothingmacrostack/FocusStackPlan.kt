@@ -14,4 +14,19 @@ object FocusStackPlan {
             maxFocusDistance * index.toFloat() / (frameCount - 1).toFloat()
         }
     }
+
+    /** User-selected far/near endpoints in diopters. Equal optical-power steps
+     * allocate samples to macro distances instead of spending them at infinity. */
+    fun generateRange(maxFocusDistance: Float, frameCount: Int,
+        far: Float, near: Float): List<Float> {
+        require(maxFocusDistance.isFinite() && maxFocusDistance > 0f)
+        require(frameCount in 3..40)
+        require(far.isFinite() && near.isFinite() && far >= 0f &&
+            near <= maxFocusDistance && near > far) {
+            "Select a far focus distance below the near focus distance."
+        }
+        return List(frameCount) { i ->
+            if (i == frameCount - 1) near else far + (near - far) * i / (frameCount - 1)
+        }
+    }
 }
