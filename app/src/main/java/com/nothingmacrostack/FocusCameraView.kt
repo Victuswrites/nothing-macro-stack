@@ -53,6 +53,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var activeMaxFocus = 0f
     private var lastReportedFocus: Float? = null
     private var jpegOrientation = 0
+    private var aeLockAvailable = false
+    private var awbLockAvailable = false
     private val pendingFrames = ArrayDeque<PendingFrame>()
 
     init { surfaceTextureListener = this }
@@ -90,6 +92,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             lastReportedFocus = null
             activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             pendingFrames.clear()
+            setCaptureLocks(true)
             post { onStatus("Starting " + frameCount + "-frame bracket. Keep the phone still.") }
             captureNextFrame(activeSession, device, reader, 0)
         }
@@ -101,6 +104,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             captureInProgress = false
             val callback = activeCapture
             activeCapture = null
+            setCaptureLocks(false)
             callback?.let { post { it("Complete: " + activeTotal + " JPEG frames saved in Pictures/NothingMacroStack.") } }
             return
         }
@@ -165,6 +169,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                if (aeLockAvailable) set(CaptureRequest.CONTROL_AE_LOCK, true)
+                if (awbLockAvailable) set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
             }.build()
             pendingFrames.addLast(PendingFrame(stackId, index + 1))
@@ -255,6 +261,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val characteristics = manager.getCameraCharacteristics(requestedCameraId)
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        aeLockAvailable = characteristics.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+        awbLockAvailable = characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
         val normalSizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
         val highResolutionSizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             map?.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
@@ -330,6 +338,16 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         }
     }
 
+    private fun setCaptureLocks(locked: Boolean) {
+        val builder = previewRequest ?: return
+        val active = session ?: return
+        try {
+            if (aeLockAvailable) builder.set(CaptureRequest.CONTROL_AE_LOCK, locked)
+            if (awbLockAvailable) builder.set(CaptureRequest.CONTROL_AWB_LOCK, locked)
+            active.setRepeatingRequest(builder.build(), null, handler)
+        } catch (_: Exception) { }
+    }
+
     private fun updatePreview() {
         val active = session ?: return
         val builder = previewRequest ?: return
@@ -341,6 +359,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
 
     private fun abortCapture(message: String) {
         captureInProgress = false
+        setCaptureLocks(false)
         pendingFrames.clear()
         val callback = activeCapture
         activeCapture = null
