@@ -26,7 +26,13 @@ data class CameraReport(
     val jpegSizes: List<Size>,
     val highResolutionJpegSizes: List<Size>,
     val rawSizes: List<Size>,
-    val focalLengths: List<Float>
+    val focalLengths: List<Float>,
+    val maximumModeJpeg: List<Size> = emptyList(),
+    val maximumModeYuv: List<Size> = emptyList(),
+    val maximumModeRaw: List<Size> = emptyList(),
+    val normalYuv: List<Size> = emptyList(),
+    val maximumPixelArray: String = "Not exposed",
+    val physicalModes: List<String> = emptyList()
 )
 
 object CameraDiagnostics {
@@ -57,7 +63,24 @@ object CameraDiagnostics {
                 val highResJpeg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     map?.getHighResolutionOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
                 } else emptyList()
-                val maxJpeg = if (Build.VERSION.SDK_INT >= 31) c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty() else emptyList()
+                val maxMap = if (Build.VERSION.SDK_INT >= 31) c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION) else null
+                val maxJpeg = maxMap?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                val maxYuv = maxMap?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+                val maxRaw = maxMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+                val normalYuv = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+                val physicalModes = if (Build.VERSION.SDK_INT >= 28) c.physicalCameraIds.map { physicalId ->
+                    runCatching {
+                        val pc = manager.getCameraCharacteristics(physicalId)
+                        val pm = pc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                        val mm = if (Build.VERSION.SDK_INT >= 31) pc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION) else null
+                        val sizes = (pm?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty() +
+                            mm?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty())
+                        val largest = sizes.maxByOrNull { it.width.toLong() * it.height }
+                        val focus = pc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+                        "$physicalId: " + (largest?.let { "${it.width}×${it.height}" } ?: "no JPEG") +
+                            " / focus " + (focus?.toString() ?: "unknown")
+                    }.getOrElse { "$physicalId: characteristics unavailable" }
+                } else emptyList()
                 val normalRaw = if (raw) map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
                 val highResRaw = if (raw && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     map?.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
@@ -90,9 +113,17 @@ object CameraDiagnostics {
                         .sortedByDescending { it.width.toLong() * it.height },
                     highResolutionJpegSizes = (highResJpeg + maxJpeg).distinctBy { "${it.width}x${it.height}" }
                         .sortedByDescending { it.width.toLong() * it.height },
-                    rawSizes = (normalRaw + highResRaw).distinctBy { "${it.width}x${it.height}" }
+                    rawSizes = (normalRaw + highResRaw + maxRaw).distinctBy { "${it.width}x${it.height}" }
                         .sortedByDescending { it.width.toLong() * it.height },
-                    focalLengths = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty()
+                    focalLengths = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty(),
+                    maximumModeJpeg = maxJpeg,
+                    maximumModeYuv = maxYuv,
+                    maximumModeRaw = maxRaw,
+                    normalYuv = normalYuv,
+                    maximumPixelArray = if (Build.VERSION.SDK_INT >= 31)
+                        c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION)
+                            ?.let { "${it.width} × ${it.height}" } ?: "Not exposed" else "Not exposed",
+                    physicalModes = physicalModes
                 )
             }.getOrNull()
         }
