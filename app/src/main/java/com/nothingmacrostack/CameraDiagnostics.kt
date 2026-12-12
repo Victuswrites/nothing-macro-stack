@@ -57,6 +57,7 @@ object CameraDiagnostics {
                 val highResJpeg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     map?.getHighResolutionOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
                 } else emptyList()
+                val maxJpeg = if (Build.VERSION.SDK_INT >= 31) c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty() else emptyList()
                 val normalRaw = if (raw) map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
                 val highResRaw = if (raw && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     map?.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
@@ -85,9 +86,9 @@ object CameraDiagnostics {
                     afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty(),
                     exposureTimeRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.toString() ?: "Not reported",
                     sensitivityRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.toString() ?: "Not reported",
-                    jpegSizes = (normalJpeg + highResJpeg).distinctBy { "${it.width}x${it.height}" }
+                    jpegSizes = (normalJpeg + highResJpeg + maxJpeg).distinctBy { "${it.width}x${it.height}" }
                         .sortedByDescending { it.width.toLong() * it.height },
-                    highResolutionJpegSizes = highResJpeg.distinctBy { "${it.width}x${it.height}" }
+                    highResolutionJpegSizes = (highResJpeg + maxJpeg).distinctBy { "${it.width}x${it.height}" }
                         .sortedByDescending { it.width.toLong() * it.height },
                     rawSizes = (normalRaw + highResRaw).distinctBy { "${it.width}x${it.height}" }
                         .sortedByDescending { it.width.toLong() * it.height },
