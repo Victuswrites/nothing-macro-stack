@@ -115,7 +115,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     result: android.hardware.camera2.TotalCaptureResult
                 ) {
                     if (triggered || !captureInProgress) return
-                    val reported = result.get(CaptureRequest.LENS_FOCUS_DISTANCE)
+                    val reported = result.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE)
                     if (reported != null && abs(reported - requestedDistance) <= maxOf(0.15f, activeMaxFocus * 0.04f)) {
                         triggered = true
                         handler?.removeCallbacksAndMessages("focus-step-" + index)
