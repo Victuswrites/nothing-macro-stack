@@ -52,7 +52,6 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var activeTotal = 0
     private var activeMaxFocus = 0f
     private var activeFocusSteps: List<Float> = emptyList()
-    private var activeFocusSteps: List<Float> = emptyList()
     private var lastReportedFocus: Float? = null
     private var jpegOrientation = 0
     private var aeLockAvailable = false
