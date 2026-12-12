@@ -51,6 +51,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var activeStackId: String? = null
     private var activeTotal = 0
     private var activeMaxFocus = 0f
+    private var lastReportedFocus: Float? = null
     private val pendingFrames = ArrayDeque<PendingFrame>()
 
     init { surfaceTextureListener = this }
@@ -85,6 +86,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             activeCapture = onStatus
             activeTotal = frameCount
             activeMaxFocus = maxFocusDistance
+            lastReportedFocus = null
             activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             pendingFrames.clear()
             post { onStatus("Starting " + frameCount + "-frame bracket. Keep the phone still.") }
@@ -108,6 +110,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             val builder = previewRequest ?: return abortCapture("Preview request is unavailable.")
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
             var triggered = false
+            val token = "focus-step-" + index
             activeSession.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
@@ -115,21 +118,31 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     result: android.hardware.camera2.TotalCaptureResult
                 ) {
                     if (triggered || !captureInProgress) return
-                    val reported = result.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE)
-                    if (reported != null && abs(reported - requestedDistance) <= maxOf(0.15f, activeMaxFocus * 0.04f)) {
+                    val reported = result.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE) ?: return
+                    val tolerance = maxOf(0.15f, activeMaxFocus * 0.04f)
+                    if (abs(reported - requestedDistance) <= tolerance) {
+                        val previous = lastReportedFocus
+                        val minStep = maxOf(0.02f, activeMaxFocus * 0.005f)
+                        if (previous != null && reported <= previous + minStep) {
+                            triggered = true
+                            handler?.removeCallbacksAndMessages(token)
+                            abortCapture("Focus did not advance at frame " + (index + 1) + ". This camera cannot produce a verified bracket.")
+                            return
+                        }
                         triggered = true
-                        handler?.removeCallbacksAndMessages("focus-step-" + index)
+                        lastReportedFocus = reported
+                        handler?.removeCallbacksAndMessages(token)
                         captureStill(activeSession, device, reader, stackId, index, requestedDistance, reported)
                     }
                 }
             }, handler)
-            // Bounded fallback for HALs that do not echo the focus value in capture results.
+            // Never label a requested focus step as successful if the HAL does not report it.
             handler?.postAtTime({
                 if (captureInProgress && !triggered) {
                     triggered = true
-                    captureStill(activeSession, device, reader, stackId, index, requestedDistance, requestedDistance)
+                    abortCapture("Lens did not reach focus step " + (index + 1) + ". Bracket stopped; earlier frames are preserved.")
                 }
-            }, "focus-step-" + index, SystemClock.uptimeMillis() + 900L)
+            }, token, SystemClock.uptimeMillis() + 2_000L)
         } catch (e: Exception) {
             abortCapture("Could not set focus for frame " + (index + 1) + ": " + (e.message ?: "camera error"))
         }
