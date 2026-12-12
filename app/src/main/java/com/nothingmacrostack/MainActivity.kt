@@ -110,7 +110,8 @@ class MainActivity : ComponentActivity() {
                         val focusValue = remember(maxFocus) { mutableFloatStateOf(maxFocus) }
                         val previewView = remember(rearReport?.id) { FocusCameraView(this@MainActivity, rearReport?.id ?: "") }
                         val bracketStatus = remember { mutableStateOf("READY · WAITING FOR CAPTURE") }
-                        var frameCount by remember { mutableIntStateOf(5) }
+                        var frameCount by remember { mutableIntStateOf(24) }
+                        var farFocus by remember(maxFocus) { mutableFloatStateOf(0f) }
 
                         Column(
                             Modifier.fillMaxSize().background(Ink).padding(horizontal = 18.dp)
@@ -168,13 +169,13 @@ class MainActivity : ComponentActivity() {
                                     }
                                     Spacer(Modifier.height(13.dp))
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("FOCUS DISTANCE", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
+                                        Text("NEAR FOCUS / PREVIEW", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
                                         Spacer(Modifier.weight(1f))
                                         Text("${"%.2f".format(focusValue.floatValue)} D", color = Paper, fontFamily = DotFont, fontSize = 12.sp)
                                     }
                                     Slider(
                                         value = focusValue.floatValue.coerceIn(0f, maxFocus.coerceAtLeast(0.01f)),
-                                        onValueChange = { focusValue.floatValue = it; previewView.setFocusDistance(it) },
+                                        onValueChange = { focusValue.floatValue = it; farFocus = farFocus.coerceAtMost(it); previewView.setFocusDistance(it) },
                                         valueRange = 0f..maxFocus.coerceAtLeast(0.01f),
                                         enabled = maxFocus > 0f
                                     )
@@ -184,17 +185,22 @@ class MainActivity : ComponentActivity() {
                                         Text("CLOSE", color = Muted, fontSize = 9.sp, fontFamily = DotFont)
                                     }
                                     Spacer(Modifier.height(10.dp))
+                                    Text("FAR FOCUS · ${"%.2f".format(farFocus)} D", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
+                                    Slider(value = farFocus.coerceIn(0f, focusValue.floatValue.coerceAtLeast(0.001f)),
+                                        onValueChange = { farFocus = it; previewView.setFocusDistance(it) },
+                                        valueRange = 0f..focusValue.floatValue.coerceAtLeast(0.001f),
+                                        enabled = focusValue.floatValue > 0f)
                                     Text("STACK PRESET", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                        PresetChip("QUICK", "05 FRAMES", frameCount == 5, Modifier.weight(1f)) { frameCount = 5 }
-                                        PresetChip("BALANCED", "10 FRAMES", frameCount == 10, Modifier.weight(1f)) { frameCount = 10 }
-                                        PresetChip("DETAIL", "12 FRAMES", frameCount == 12, Modifier.weight(1f)) { frameCount = 12 }
+                                        PresetChip("QUICK", "12 FRAMES", frameCount == 12, Modifier.weight(1f)) { frameCount = 12 }
+                                        PresetChip("BALANCED", "24 FRAMES", frameCount == 24, Modifier.weight(1f)) { frameCount = 24 }
+                                        PresetChip("DETAIL", "40 FRAMES", frameCount == 40, Modifier.weight(1f)) { frameCount = 40 }
                                     }
                                     Spacer(Modifier.height(12.dp))
                                     Button(
-                                        onClick = { previewView.captureFocusBracket(maxFocus, frameCount) { msg -> bracketStatus.value = msg.uppercase() } },
-                                        enabled = maxFocus > 0f && rearReport != null,
+                                        onClick = { previewView.captureFocusBracket(maxFocus, frameCount, farFocus, focusValue.floatValue) { msg -> bracketStatus.value = msg.uppercase() } },
+                                        enabled = maxFocus > 0f && rearReport != null && focusValue.floatValue > farFocus,
                                         colors = ButtonDefaults.buttonColors(containerColor = SignalRed, disabledContainerColor = PanelRaised),
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.fillMaxWidth().height(54.dp)
