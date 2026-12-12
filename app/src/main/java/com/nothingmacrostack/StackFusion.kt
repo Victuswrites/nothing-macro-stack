@@ -15,6 +15,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.*
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class FusionResult(val uri: Uri, val width: Int, val height: Int, val frameCount: Int)
 
@@ -105,9 +109,11 @@ object StackFusion {
 
         val runtime = Runtime.getRuntime()
         val available = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory()) - RESERVE_BYTES
-        // Two packed accumulators (16 B/pixel), decoded and warped bitmaps,
-        // temporary color buffers, decoder scratch and final output.
-        val budgetPixels = (available / 32L).coerceAtLeast(250_000L)
+        // Disk-backed strips hold the fusion accumulators; only one decoded
+        // source OR the final bitmap is resident at a time. Leave room for
+        // decoding overhead and reserve temporary storage for all three bands.
+        val diskBudget = (context.cacheDir.usableSpace - 128L * 1024 * 1024) / 24L
+        val budgetPixels = min(available / 10L, diskBudget).coerceAtLeast(250_000L)
         val maxSide = sqrt(budgetPixels.toDouble() * max(w.toDouble() / h, h.toDouble() / w))
             .toInt().coerceIn(512, 10000)
         val sizing = decode(context, referenceUri, maxSide) ?: error("Could not decode output resolution.")
@@ -119,129 +125,174 @@ object StackFusion {
         } finally {
             sizing.recycle()
         }
-        val basePacked = LongArray(Math.multiplyExact(outputWidth, outputHeight))
-        val detailPacked = LongArray(basePacked.size)
-        val row = IntArray(outputWidth)
-        val maskX = IntArray(outputWidth)
-        val fracX = FloatArray(outputWidth)
-        for (x in 0 until outputWidth) {
-            val px = crop.left + (x + 0.5f) * crop.width / outputWidth
-            maskX[x] = px.toInt().coerceIn(0, w - 2)
-            fracX[x] = (px - maskX[x]).coerceIn(0f, 1f)
+        val pixels = outputWidth.toLong() * outputHeight
+        val byteCount = pixels * 24L
+        require(context.cacheDir.usableSpace > byteCount + 64L * 1024 * 1024) {
+            "Not enough free storage for high-resolution fusion."
         }
-        var used = 0
-        for (f in frames) {
-            checkActive()
-            val source = decode(context, f.uri, maxSide) ?: error("A previously readable frame could not be decoded.")
-            val aligned = try {
-                Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888).also {
-                    try {
-                        Canvas(it).drawBitmap(source, outputMatrix(source, f.transform, crop, w, h,
-                            outputWidth, outputHeight), filterPaint)
-                    } catch (e: Throwable) {
-                        it.recycle()
-                        throw e
-                    }
-                }
-            } finally {
-                source.recycle()
-            }
-            try {
-                val detailMask = f.weights
-                val baseMask = boxBlur(detailMask, w, h, 3)
-                // Two-band fusion: a 5x5 binomial low-pass for color/base,
-                // plus a signed residual for fine detail. The wider base
-                // ownership removes seams, while the narrower detail mask
-                // avoids averaging sharp texture with out-of-focus texture.
-                val kernel = intArrayOf(1, 4, 6, 4, 1)
-                val ring = Array(5) { IntArray(outputWidth * 3) }
-                val sourceRow = IntArray(outputWidth)
-                fun horizontalBlur(sy: Int, dest: IntArray) {
-                    aligned.getPixels(sourceRow, 0, outputWidth, 0, sy.coerceIn(0, outputHeight - 1), outputWidth, 1)
-                    for (x in 0 until outputWidth) {
-                        var rr = 0; var gg = 0; var bb = 0
-                        for (k in -2..2) {
-                            val p = sourceRow[(x + k).coerceIn(0, outputWidth - 1)]
-                            val v = kernel[k + 2]
-                            rr += ((p ushr 16) and 255) * v
-                            gg += ((p ushr 8) and 255) * v
-                            bb += (p and 255) * v
-                        }
-                        dest[x * 3] = rr
-                        dest[x * 3 + 1] = gg
-                        dest[x * 3 + 2] = bb
-                    }
-                }
-                for (k in 0..4) horizontalBlur(k - 2, ring[k])
-                var first = 0
-                for (y in 0 until outputHeight) {
-                    if (y % 64 == 0) checkActive()
-                    aligned.getPixels(row, 0, outputWidth, 0, y, outputWidth, 1)
-                    val py = crop.top + (y + 0.5f) * crop.height / outputHeight
-                    val iy = py.toInt().coerceIn(0, h - 2)
-                    val fy = (py - iy).coerceIn(0f, 1f)
-                    val top = iy * w
-                    val bottom = top + w
-                    val offset = y * outputWidth
-                    for (x in 0 until outputWidth) {
-                        val ix = maskX[x]
-                        val fx = fracX[x]
-                        val bw = quantizedWeight(baseMask, top, bottom, ix, fx, fy)
-                        val dw = quantizedWeight(detailMask, top, bottom, ix, fx, fy)
-                        if (bw == 0 && dw == 0) continue
-                        var lr = 0; var lg = 0; var lb = 0
-                        for (k in 0..4) {
-                            val v = ring[(first + k) % 5]
-                            val weight = kernel[k]
-                            lr += v[x * 3] * weight
-                            lg += v[x * 3 + 1] * weight
-                            lb += v[x * 3 + 2] * weight
-                        }
-                        lr = (lr + 128) / 256
-                        lg = (lg + 128) / 256
-                        lb = (lb + 128) / 256
-                        if (bw > 0) basePacked[offset + x] += pack(bw, lr, lg, lb)
-                        if (dw > 0) {
-                            val p = row[x]
-                            // Signed detail is biased by 255 for unsigned packing.
-                            detailPacked[offset + x] += pack(dw,
-                                ((p ushr 16) and 255) - lr + 255,
-                                ((p ushr 8) and 255) - lg + 255,
-                                (p and 255) - lb + 255)
-                        }
-                    }
-                    if (y + 1 < outputHeight) {
-                        horizontalBlur(y + 3, ring[first])
-                        first = (first + 1) % 5
-                    }
-                }
-                used++
-            } finally {
-                aligned.recycle()
-            }
-        }
-        val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
+        val scratch = File.createTempFile("nms-fusion-", ".bin", context.cacheDir)
         try {
-            for (y in 0 until outputHeight) {
-                if (y % 64 == 0) checkActive()
+            RandomAccessFile(scratch, "rw").use { disk ->
+                disk.setLength(byteCount)
+                val stripRows = 64
+                val stride = outputWidth * 24
+                val storage = ByteBuffer.allocate(stride * stripRows).order(ByteOrder.LITTLE_ENDIAN)
+                val row = IntArray(outputWidth)
+                val maskX = IntArray(outputWidth)
+                val fracX = FloatArray(outputWidth)
                 for (x in 0 until outputWidth) {
-                    val i = y * outputWidth + x
-                    val base = basePacked[i]
-                    val detail = detailPacked[i]
-                    val bw = (base ushr 48).toInt()
-                    val dw = (detail ushr 48).toInt()
-                    check(bw > 0 && dw > 0) { "An output pixel has no contributing source." }
-                    val r = (channel(base, 32, bw) + channel(detail, 32, dw) - 255).coerceIn(0, 255)
-                    val g = (channel(base, 16, bw) + channel(detail, 16, dw) - 255).coerceIn(0, 255)
-                    val b = (channel(base, 0, bw) + channel(detail, 0, dw) - 255).coerceIn(0, 255)
-                    row[x] = (255 shl 24) or (r shl 16) or (g shl 8) or b
+                    val px = crop.left + (x + 0.5f) * crop.width / outputWidth
+                    maskX[x] = px.toInt().coerceIn(0, w - 2)
+                    fracX[x] = (px - maskX[x]).coerceIn(0f, 1f)
                 }
-                output.setPixels(row, 0, outputWidth, 0, y, outputWidth, 1)
+                var used = 0
+                for (f in frames) {
+                    checkActive()
+                    val source = decode(context, f.uri, maxSide)
+                        ?: error("A previously readable frame could not be decoded.")
+                    try {
+                        val detailMask = f.weights
+                        val midMask = boxBlur(detailMask, w, h, 3)
+                        val baseMask = boxBlur(detailMask, w, h, 7)
+                        val transform = outputMatrix(source, f.transform, crop, w, h, outputWidth, outputHeight)
+                        for (start in 0 until outputHeight step stripRows) {
+                            checkActive()
+                            val count = min(stripRows, outputHeight - start)
+                            val bytes = count * stride
+                            val offset = start.toLong() * stride
+                            disk.seek(offset)
+                            disk.readFully(storage.array(), 0, bytes)
+                            storage.position(0)
+                            val topHalo = max(0, start - 4)
+                            val bottomHalo = min(outputHeight, start + count + 4)
+                            val tile = Bitmap.createBitmap(outputWidth, bottomHalo - topHalo, Bitmap.Config.ARGB_8888)
+                            try {
+                                val canvas = Canvas(tile)
+                                canvas.translate(0f, -topHalo.toFloat())
+                                canvas.drawBitmap(source, transform, filterPaint)
+                                fuseStrip(tile, start, topHalo, count, outputWidth, outputHeight, w, h, crop,
+                                    maskX, fracX, baseMask, midMask, detailMask, storage, row)
+                            } finally { tile.recycle() }
+                            disk.seek(offset)
+                            disk.write(storage.array(), 0, bytes)
+                        }
+                        used++
+                    } finally { source.recycle() }
+                }
+                val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
+                try {
+                    for (start in 0 until outputHeight step stripRows) {
+                        checkActive()
+                        val count = min(stripRows, outputHeight - start)
+                        disk.seek(start.toLong() * stride)
+                        disk.readFully(storage.array(), 0, count * stride)
+                        storage.position(0)
+                        for (y in 0 until count) {
+                            for (x in 0 until outputWidth) {
+                                val base = storage.getLong()
+                                val mid = storage.getLong()
+                                val detail = storage.getLong()
+                                val bw = (base ushr 48).toInt()
+                                val mw = (mid ushr 48).toInt()
+                                val dw = (detail ushr 48).toInt()
+                                check(bw > 0 && mw > 0 && dw > 0) { "An output pixel has no contributing source." }
+                                fun color(shift: Int): Int = (channel(base, shift, bw) +
+                                    channel(mid, shift, mw) + channel(detail, shift, dw) - 510).coerceIn(0, 255)
+                                row[x] = (255 shl 24) or (color(32) shl 16) or (color(16) shl 8) or color(0)
+                            }
+                            output.setPixels(row, 0, outputWidth, 0, start + y, outputWidth, 1)
+                        }
+                    }
+                    checkActive()
+                    return export(context, output, used)
+                } finally { output.recycle() }
             }
-            checkActive()
-            return export(context, output, used)
-        } finally {
-            output.recycle()
+        } finally { scratch.delete() }
+    }
+
+    /**
+     * Three-band, undecimated Laplacian decomposition. The two Gaussian
+     * approximations are separable binomial filters; four rows of overlap
+     * guarantee exactly the same result on either side of a strip boundary.
+     */
+    private fun fuseStrip(tile: Bitmap, start: Int, topHalo: Int, count: Int,
+        width: Int, height: Int, w: Int, h: Int, crop: Crop, maskX: IntArray,
+        fracX: FloatArray, baseMask: FloatArray, midMask: FloatArray, detailMask: FloatArray,
+        storage: ByteBuffer, row: IntArray) {
+        val k5 = intArrayOf(1, 4, 6, 4, 1)
+        val k9 = intArrayOf(1, 8, 28, 56, 70, 56, 28, 8, 1)
+        val fineRing = Array(9) { IntArray(width * 3) }
+        val broadRing = Array(9) { IntArray(width * 3) }
+        val sourceRow = IntArray(width)
+        fun horizontal(sy: Int, slot: Int) {
+            tile.getPixels(sourceRow, 0, width, 0, sy.coerceIn(0, height - 1) - topHalo, width, 1)
+            val fine = fineRing[slot]
+            val broad = broadRing[slot]
+            for (x in 0 until width) {
+                var fr = 0; var fg = 0; var fb = 0
+                var br = 0; var bg = 0; var bb = 0
+                for (k in -4..4) {
+                    val p = sourceRow[(x + k).coerceIn(0, width - 1)]
+                    val r = (p ushr 16) and 255
+                    val g = (p ushr 8) and 255
+                    val b = p and 255
+                    val v = k9[k + 4]
+                    br += r * v; bg += g * v; bb += b * v
+                    if (k in -2..2) {
+                        val q = k5[k + 2]
+                        fr += r * q; fg += g * q; fb += b * q
+                    }
+                }
+                val i = x * 3
+                fine[i] = fr; fine[i + 1] = fg; fine[i + 2] = fb
+                broad[i] = br; broad[i + 1] = bg; broad[i + 2] = bb
+            }
+        }
+        for (k in 0..8) horizontal(start + k - 4, k)
+        var first = 0
+        for (y in start until start + count) {
+            tile.getPixels(row, 0, width, 0, y - topHalo, width, 1)
+            val py = crop.top + (y + 0.5f) * crop.height / height
+            val iy = py.toInt().coerceIn(0, h - 2)
+            val fy = (py - iy).coerceIn(0f, 1f)
+            val top = iy * w
+            val bottom = top + w
+            for (x in 0 until width) {
+                val ix = maskX[x]; val fx = fracX[x]
+                val bw = quantizedWeight(baseMask, top, bottom, ix, fx, fy)
+                val mw = quantizedWeight(midMask, top, bottom, ix, fx, fy)
+                val dw = quantizedWeight(detailMask, top, bottom, ix, fx, fy)
+                val pos = storage.position()
+                if (bw == 0 && mw == 0 && dw == 0) {
+                    storage.position(pos + 24)
+                    continue
+                }
+                var fr = 0; var fg = 0; var fb = 0
+                var br = 0; var bg = 0; var bb = 0
+                val i = x * 3
+                for (k in 0..8) {
+                    val slot = (first + k) % 9
+                    val q = k9[k]
+                    val broad = broadRing[slot]
+                    br += broad[i] * q; bg += broad[i + 1] * q; bb += broad[i + 2] * q
+                    if (k in 2..6) {
+                        val v = k5[k - 2]
+                        val fine = fineRing[slot]
+                        fr += fine[i] * v; fg += fine[i + 1] * v; fb += fine[i + 2] * v
+                    }
+                }
+                fr = (fr + 128) / 256; fg = (fg + 128) / 256; fb = (fb + 128) / 256
+                br = (br + 32768) / 65536; bg = (bg + 32768) / 65536; bb = (bb + 32768) / 65536
+                val p = row[x]
+                storage.putLong(storage.getLong(pos) + pack(bw, br, bg, bb))
+                storage.putLong(storage.getLong(pos + 8) + pack(mw, fr - br + 255, fg - bg + 255, fb - bb + 255))
+                storage.putLong(storage.getLong(pos + 16) + pack(dw, ((p ushr 16) and 255) - fr + 255,
+                    ((p ushr 8) and 255) - fg + 255, (p and 255) - fb + 255))
+            }
+            if (y + 1 < start + count) {
+                horizontal(y + 5, first)
+                first = (first + 1) % 9
+            }
         }
     }
 
