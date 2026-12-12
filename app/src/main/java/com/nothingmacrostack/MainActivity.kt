@@ -95,10 +95,10 @@ class MainActivity : ComponentActivity() {
                         val reports = remember {
                             runCatching { CameraDiagnostics.inspect(this@MainActivity) }.getOrDefault(emptyList())
                         }
-                        val rearReport = reports.firstOrNull { it.facing == "Back" }
+                        val rearReport = reports.filter { it.facing == "Back" }.maxByOrNull { report -> report.jpegSizes.firstOrNull()?.let { it.width.toLong() * it.height } ?: 0L }
                         val maxFocus = rearReport?.minimumFocusDistance ?: 0f
                         val focusValue = remember(maxFocus) { mutableFloatStateOf(maxFocus) }
-                        val previewView = remember { FocusCameraView(this@MainActivity) }
+                        val previewView = remember(rearReport?.id) { FocusCameraView(this@MainActivity, rearReport?.id ?: "") }
                         val bracketStatus = remember { mutableStateOf("READY · WAITING FOR CAPTURE") }
                         var frameCount by remember { mutableIntStateOf(5) }
 
