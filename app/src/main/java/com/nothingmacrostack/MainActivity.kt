@@ -205,13 +205,21 @@ class MainActivity : ComponentActivity() {
                                         reports.forEach { report ->
                                             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 Text("CAMERA ${report.id}  /  ${report.facing.uppercase()}", color = Paper, fontFamily = DotFont, fontSize = 13.sp)
-                                                DiagnosticLine("Hardware level", report.hardwareLevel.toString())
-                                                DiagnosticLine("Sensor array", report.pixelArray.toString())
+                                                DiagnosticLine("Hardware level", report.hardwareLevel)
+                                                DiagnosticLine("Sensor pixel array", report.pixelArray)
+                                                DiagnosticLine("Sensor physical size", report.physicalSize)
+                                                DiagnosticLine("Active sensor area", report.activeArray)
                                                 DiagnosticLine("Minimum focus", report.minimumFocusDistance?.let { "$it diopters" } ?: "Not reported")
+                                                DiagnosticLine("Focus calibration", report.focusCalibration)
                                                 DiagnosticLine("Manual sensor", if (report.manualSensor) "SUPPORTED" else "NOT REPORTED")
+                                                DiagnosticLine("AF modes", report.afModes.joinToString())
+                                                DiagnosticLine("Exposure time range", report.exposureTimeRange)
+                                                DiagnosticLine("ISO range", report.sensitivityRange)
+                                                DiagnosticLine("Logical multi-camera", if (report.logicalMultiCamera) "YES" else "NO")
+                                                DiagnosticLine("Physical camera IDs", report.physicalCameraIds.joinToString().ifBlank { "Not exposed" })
                                                 DiagnosticLine("RAW capture", if (report.rawCapability) "SUPPORTED" else "NOT REPORTED")
-                                                DiagnosticLine("Largest JPEG", report.jpegSizes.firstOrNull()?.let { "${it.width} × ${it.height}" } ?: "Not reported")
-                                                DiagnosticLine("Largest RAW", report.rawSizes.firstOrNull()?.let { "${it.width} × ${it.height}" } ?: "Unavailable")
+                                                DiagnosticLine("Largest JPEG", report.jpegSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Not reported")
+                                                DiagnosticLine("Largest RAW", report.rawSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Unavailable")
                                                 DiagnosticLine("Focal lengths", report.focalLengths.joinToString())
                                             }
                                         }
