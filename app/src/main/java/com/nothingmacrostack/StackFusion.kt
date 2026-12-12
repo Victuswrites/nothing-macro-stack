@@ -12,7 +12,6 @@ import android.os.Environment
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.IOException
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -46,7 +45,7 @@ object StackFusion {
                 var processed = 0
 
                 try {
-                    updateFocusMap(reference, width, height, bestScores, bestPixels)
+                    updateFocusMap(reference, width, height, bestScores, bestPixels, isFirstFrame = true)
                     processed++
 
                     for (uri in sources.drop(1)) {
@@ -58,7 +57,7 @@ object StackFusion {
                             }
                             val aligned = alignTranslation(reference, candidate)
                             if (aligned !== candidate && !candidate.isRecycled) candidate.recycle()
-                            updateFocusMap(aligned, width, height, bestScores, bestPixels)
+                            updateFocusMap(aligned, width, height, bestScores, bestPixels, isFirstFrame = false)
                             processed++
                             if (!aligned.isRecycled) aligned.recycle()
                         } catch (e: Exception) {
@@ -106,7 +105,8 @@ object StackFusion {
         width: Int,
         height: Int,
         bestScores: FloatArray,
-        bestPixels: IntArray
+        bestPixels: IntArray,
+        isFirstFrame: Boolean
     ) {
         val pixels = IntArray(width * height)
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
@@ -136,7 +136,7 @@ object StackFusion {
             }
         }
         // The reference frame supplies the one-pixel outer border.
-        if (bestScores[0] < 0f) {
+        if (isFirstFrame) {
             for (x in 0 until width) {
                 bestPixels[x] = pixels[x]
                 bestPixels[(height - 1) * width + x] = pixels[(height - 1) * width + x]
