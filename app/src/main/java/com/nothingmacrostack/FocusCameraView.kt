@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.graphics.BitmapFactory
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -49,8 +50,11 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var previewSurface: Surface? = null
     private var worker: HandlerThread? = null
     private var handler: Handler? = null
-    private var focusDistance = 0f
-    private var captureInProgress = false
+    @Volatile private var focusDistance = 0f
+    @Volatile var configuredResolution: String = "Not configured"
+        private set
+    private var actualResolution = ""
+    @Volatile private var captureInProgress = false
     private var activeCapture: ((String) -> Unit)? = null
     private var activeStackId: String? = null
     private var activeTotal = 0
@@ -119,6 +123,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             }
             activeFocusTolerance = ((nearFocusDistance - farFocusDistance) / (activeTotal - 1) * 0.42f).coerceIn(0.005f, 0.12f)
             lastReportedFocus = null
+            actualResolution = ""
             activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             pendingFrames.clear()
             val mode = jpegMode
@@ -196,7 +201,9 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             activeFocusSteps = emptyList()
             setCaptureLocks(false)
             updatePreview()
-            callback?.let { post { it("Complete: " + activeTotal + " JPEG frames saved in Pictures/NothingMacroStack.") } }
+            val completed = activeTotal
+            val resolution = actualResolution
+            callback?.let { post { it("Complete: $completed JPEG frames · $resolution · Pictures/NothingMacroStack.") } }
             return
         }
 
@@ -259,6 +266,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 if (aeLockAvailable) set(CaptureRequest.CONTROL_AE_LOCK, true)
                 if (awbLockAvailable) set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
@@ -278,6 +287,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             }
             activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                    if (activeStackId != stackId || !captureInProgress) return
                     pendingFrames.removeLastOccurrence(PendingFrame(stackId, index + 1))
                     abortCapture("Camera rejected frame " + (index + 1) + ". Earlier frames are preserved.")
                 }
@@ -287,7 +297,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     pendingFrames.removeLastOccurrence(PendingFrame(stackId, index + 1))
                     abortCapture("Timed out waiting for frame " + (index + 1) + ". Earlier frames are preserved.")
                 }
-            }, 10_000L)
+            }, if (jpegMode?.size?.let { it.width.toLong() * it.height >= 40_000_000 } == true) 30_000L else 12_000L)
         } catch (e: Exception) {
             abortCapture("Could not capture frame " + (index + 1) + ": " + (e.message ?: "camera error"))
         }
@@ -296,18 +306,28 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private fun onJpegAvailable(reader: ImageReader) {
         val image = try { reader.acquireNextImage() } catch (_: Exception) { null } ?: return
         try {
+            if (reader !== imageReader || !captureInProgress) return
             val frame = pendingFrames.pollFirst() ?: return
+            if (frame.stackId != activeStackId) return
             val buffer = image.planes[0].buffer
             val bytes = ByteArray(buffer.remaining())
             buffer.get(bytes)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            check(bounds.outWidth > 0 && bounds.outHeight > 0) { "Invalid JPEG returned by camera." }
+            val measured = String.format(Locale.US, "%d×%d / %.1f MP", bounds.outWidth, bounds.outHeight,
+                bounds.outWidth.toLong() * bounds.outHeight / 1e6)
+            if (actualResolution.isNotEmpty() && measured != actualResolution)
+                error("Camera changed JPEG dimensions during the bracket.")
+            actualResolution = measured
             saveJpeg(bytes, frame.stackId, frame.number)
             val callback = activeCapture
-            callback?.let { post { it("Saved frame " + frame.number + "/" + activeTotal + ".") } }
+            callback?.let { post { it("Saved frame " + frame.number + "/" + activeTotal + " · " + measured) } }
             handler?.post {
                 val active = session
                 val device = camera
                 val currentReader = imageReader
-                if (active != null && device != null && currentReader != null) {
+                if (captureInProgress && activeStackId == frame.stackId && active != null && device != null && currentReader === reader) {
                     captureNextFrame(active, device, currentReader, frame.number)
                 }
             }
@@ -443,6 +463,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     session = configured
                     imageReader = reader
                     jpegMode = mode
+                    configuredResolution = String.format(Locale.US, "%d×%d / %.1f MP", size.width, size.height, size.width.toLong() * size.height / 1e6)
                     updatePreview()
                 }
 
@@ -489,6 +510,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/NothingMacroStack/" + stackId)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
@@ -498,6 +520,10 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                 output.write(bytes)
                 output.flush()
             } ?: error("MediaStore could not open the frame file.")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                check(context.contentResolver.update(uri, ready, null, null) > 0) { "Could not publish JPEG." }
+            }
         } catch (e: Exception) {
             context.contentResolver.delete(uri, null, null)
             throw e
@@ -525,6 +551,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
 
     private fun abortCapture(message: String) {
         captureInProgress = false
+        activeStackId = null
         setCaptureLocks(false)
         updatePreview()
         pendingFrames.clear()
@@ -544,6 +571,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         previewRequest = null
         imageReader?.close()
         imageReader = null
+        jpegMode = null
+        configuredResolution = "Not configured"
         previewSurface?.release()
         previewSurface = null
         worker?.quitSafely()
