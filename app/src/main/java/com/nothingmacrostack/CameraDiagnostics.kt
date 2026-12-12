@@ -24,6 +24,7 @@ data class CameraReport(
     val exposureTimeRange: String,
     val sensitivityRange: String,
     val jpegSizes: List<Size>,
+    val highResolutionJpegSizes: List<Size>,
     val rawSizes: List<Size>,
     val focalLengths: List<Float>
 )
@@ -52,6 +53,14 @@ object CameraDiagnostics {
                 val raw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
                 val logical = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
                 val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val normalJpeg = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                val highResJpeg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    map?.getHighResolutionOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                } else emptyList()
+                val normalRaw = if (raw) map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty() else emptyList()
+                val highResRaw = if (raw && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    map?.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+                } else emptyList()
                 val calibration = when (c.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)) {
                     CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED -> "Calibrated"
                     CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE -> "Approximate"
@@ -63,7 +72,7 @@ object CameraDiagnostics {
                     facing = facing,
                     hardwareLevel = level,
                     pixelArray = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-                        ?.let { it.width.toString() + " × " + it.height } ?: "Not reported",
+                        ?.let { "${it.width} × ${it.height}" } ?: "Not reported",
                     physicalSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
                         ?.let { String.format(java.util.Locale.US, "%.2f × %.2f mm", it.width, it.height) } ?: "Not reported",
                     activeArray = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.toString() ?: "Not reported",
@@ -76,10 +85,12 @@ object CameraDiagnostics {
                     afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList().orEmpty(),
                     exposureTimeRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.toString() ?: "Not reported",
                     sensitivityRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.toString() ?: "Not reported",
-                    jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                    jpegSizes = (normalJpeg + highResJpeg).distinctBy { "${it.width}x${it.height}" }
                         .sortedByDescending { it.width.toLong() * it.height },
-                    rawSizes = if (raw) map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
-                        .sortedByDescending { it.width.toLong() * it.height } else emptyList(),
+                    highResolutionJpegSizes = highResJpeg.distinctBy { "${it.width}x${it.height}" }
+                        .sortedByDescending { it.width.toLong() * it.height },
+                    rawSizes = (normalRaw + highResRaw).distinctBy { "${it.width}x${it.height}" }
+                        .sortedByDescending { it.width.toLong() * it.height },
                     focalLengths = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty()
                 )
             }.getOrNull()
