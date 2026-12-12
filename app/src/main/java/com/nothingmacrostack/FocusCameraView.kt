@@ -24,6 +24,7 @@ import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.ArrayDeque
 
 /**
  * Camera2 rear preview, manual focus, and a basic JPEG focus-bracket capture.
@@ -40,6 +41,7 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
     private var selectedCameraId: String? = null
     private var focusDistance = 0f
     private var captureInProgress = false
+    private val pendingImageNames = ArrayDeque<Pair<String, Int>>()
 
     init {
         surfaceTextureListener = this
@@ -73,8 +75,10 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                 return@post
             }
             captureInProgress = true
+            val stackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+            synchronized(pendingImageNames) { pendingImageNames.clear() }
             post { onStatus("Starting $frameCount-frame focus bracket…") }
-            captureNextFrame(activeSession, device, reader, safeMax, frameCount, 0, onStatus)
+            captureNextFrame(activeSession, device, reader, safeMax, frameCount, 0, stackId, onStatus)
         }
     }
 
@@ -85,6 +89,7 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
         maxFocus: Float,
         total: Int,
         index: Int,
+        stackId: String,
         onStatus: (String) -> Unit
     ) {
         if (index >= total) {
@@ -104,6 +109,7 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                 set(CaptureRequest.JPEG_ORIENTATION, 0)
             }.build()
 
+            synchronized(pendingImageNames) { pendingImageNames.addLast(stackId to (index + 1)) }
             activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
@@ -112,7 +118,7 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                 ) {
                     post { onStatus("Captured focus frame ${index + 1} of $total…") }
                     handler?.postDelayed({
-                        captureNextFrame(activeSession, device, reader, maxFocus, total, index + 1, onStatus)
+                        captureNextFrame(activeSession, device, reader, maxFocus, total, index + 1, stackId, onStatus)
                     }, 300L)
                 }
 
@@ -122,11 +128,13 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                     failure: CaptureFailure
                 ) {
                     captureInProgress = false
+                    synchronized(pendingImageNames) { pendingImageNames.removeLastOccurrence(stackId to (index + 1)) }
                     post { onStatus("Capture failed at frame ${index + 1}. Try again.") }
                 }
             }, handler)
         } catch (_: Exception) {
             captureInProgress = false
+            synchronized(pendingImageNames) { pendingImageNames.removeLastOccurrence(stackId to (index + 1)) }
             post { onStatus("Could not start focus capture. Reopen the camera and try again.") }
         }
     }
@@ -185,7 +193,8 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                 val buffer = image.planes[0].buffer
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
-                saveJpeg(bytes)
+                val imageName = synchronized(pendingImageNames) { if (pendingImageNames.isEmpty()) null else pendingImageNames.removeFirst() }
+                if (imageName != null) saveJpeg(bytes, imageName.first, imageName.second)
             } finally {
                 image.close()
             }
@@ -220,15 +229,15 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
         }
     }
 
-    private fun saveJpeg(bytes: ByteArray) {
+    private fun saveJpeg(bytes: ByteArray, stackId: String, frameNumber: Int) {
         try {
             val resolver = context.contentResolver
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "NMS_$timestamp.jpg")
+                put(MediaStore.Images.Media.DISPLAY_NAME, "NMS_${stackId}_F${frameNumber.toString().padStart(2, '0')}.jpg")
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/NothingMacroStack")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/NothingMacroStack/" + stackId)
                 }
             }
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
