@@ -50,14 +50,18 @@ import kotlinx.coroutines.withContext
 private data class GalleryPhoto(val uri: Uri, val name: String, val date: Long, val project: String)
 
 @Composable
-fun MacroGallery(context: Context) {
+fun MacroGallery(context: Context, mediaAccessGranted: Boolean) {
     var photos by remember { mutableStateOf<List<GalleryPhoto>>(emptyList()) }
     var selected by remember { mutableStateOf<GalleryPhoto?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("YOUR ON-DEVICE MACRO LIBRARY") }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) { photos = withContext(Dispatchers.IO) { loadMacroPhotos(context) } }
+    LaunchedEffect(mediaAccessGranted) {
+        photos = withContext(Dispatchers.IO) { loadMacroPhotos(context) }
+        if (!mediaAccessGranted) message = "ALLOW PHOTO ACCESS TO PREVIEW AND FUSE FRAMES"
+        else message = "YOUR ON-DEVICE MACRO LIBRARY"
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -144,12 +148,12 @@ private fun loadMacroPhotos(context: Context): List<GalleryPhoto> {
     return result
 }
 
-private fun loadBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? {
+private fun loadBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
     var sample = 1
     while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > maxSide) sample *= 2
-    return context.contentResolver.openInputStream(uri)?.use {
+    context.contentResolver.openInputStream(uri)?.use {
         BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
     }
-}
+}.getOrNull()
