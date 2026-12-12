@@ -33,6 +33,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -105,11 +106,15 @@ class MainActivity : ComponentActivity() {
                         val reports = remember {
                             runCatching { CameraDiagnostics.inspect(this@MainActivity) }.getOrDefault(emptyList())
                         }
-                        val rearReport = reports.filter { it.facing == "Back" }.maxByOrNull { report -> report.jpegSizes.firstOrNull()?.let { it.width.toLong() * it.height } ?: 0L }
+                        val rearOptions = remember(reports) { reports.filter { it.facing == "Back" }
+                            .sortedWith(compareByDescending<CameraReport> { (it.minimumFocusDistance ?: 0f) > 0f }
+                                .thenByDescending { it.jpegSizes.firstOrNull()?.let { s -> s.width.toLong() * s.height } ?: 0L }) }
+                        var rearIndex by remember(rearOptions) { mutableIntStateOf(0) }
+                        val rearReport = rearOptions.getOrNull(rearIndex)
                         val maxFocus = rearReport?.minimumFocusDistance ?: 0f
                         val focusValue = remember(maxFocus) { mutableFloatStateOf(maxFocus) }
                         val previewView = remember(rearReport?.id) { FocusCameraView(this@MainActivity, rearReport?.id ?: "") }
-                        val bracketStatus = remember { mutableStateOf("READY · WAITING FOR CAPTURE") }
+                        val bracketStatus = remember(rearReport?.id) { mutableStateOf("READY · WAITING FOR CAPTURE") }
                         var frameCount by remember { mutableIntStateOf(0) }
                         var farFocus by remember(maxFocus) { mutableFloatStateOf(0f) }
 
@@ -143,11 +148,13 @@ class MainActivity : ComponentActivity() {
                                             .background(Color(0xFF101216)).border(1.dp, PanelRaised, RoundedCornerShape(22.dp))
                                     ) {
                                         if (rearReport != null) {
-                                            AndroidView(
-                                                factory = { previewView },
-                                                modifier = Modifier.fillMaxSize(),
-                                                update = { it.setFocusDistance(focusValue.floatValue) }
-                                            )
+                                            key(rearReport.id) {
+                                                AndroidView(
+                                                    factory = { previewView.also { it.setFocusDistance(focusValue.floatValue) } },
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    update = { }
+                                                )
+                                            }
                                             // Simple framing overlay, intentionally non-interactive.
                                             Box(Modifier.align(Alignment.Center).size(112.dp).border(1.dp, Color.White.copy(alpha = .65f), RoundedCornerShape(4.dp)))
                                             Box(Modifier.align(Alignment.Center).size(5.dp).clip(CircleShape).background(SignalRed))
@@ -158,7 +165,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                             Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
                                                 Text("REAR CAMERA  /  ID ${rearReport.id}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
-                                                Text(rearReport.jpegSizes.firstOrNull()?.let { "${it.width} × ${it.height}" } ?: "STILL SIZE UNKNOWN", color = Muted, fontSize = 10.sp)
+                                                Text(rearReport.jpegSizes.firstOrNull()?.let { "ADVERTISED: ${it.width} × ${it.height}" } ?: "STILL SIZE UNKNOWN", color = Muted, fontSize = 10.sp)
                                             }
                                         } else {
                                             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -168,6 +175,13 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     Spacer(Modifier.height(13.dp))
+                                    if (rearOptions.size > 1) {
+                                        Button(onClick = { rearIndex = (rearIndex + 1) % rearOptions.size },
+                                            colors = ButtonDefaults.buttonColors(containerColor = PanelRaised),
+                                            modifier = Modifier.fillMaxWidth().height(38.dp)) {
+                                            Text("SWITCH REAR CAMERA · ID ${rearReport?.id ?: "-"}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
+                                        }
+                                    }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text("NEAR FOCUS / PREVIEW", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
                                         Spacer(Modifier.weight(1f))
@@ -236,7 +250,13 @@ class MainActivity : ComponentActivity() {
                                                 DiagnosticLine("RAW capture", if (report.rawCapability) "SUPPORTED" else "NOT REPORTED")
                                                 DiagnosticLine("Largest JPEG", report.jpegSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Not reported")
                                                 DiagnosticLine("High-resolution JPEG modes", report.highResolutionJpegSizes.joinToString { it.width.toString() + "×" + it.height }.ifBlank { "None exposed" })
-                                                DiagnosticLine("Largest RAW", report.rawSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Unavailable")
+                                                DiagnosticLine("Largest RAW", report.rawSizes.maxByOrNull { it.width.toLong() * it.height }?.let { "${it.width} × ${it.height}" } ?: "Unavailable")
+                                                DiagnosticLine("Max sensor array", report.maximumPixelArray)
+                                                DiagnosticLine("Maximum-mode JPEG", report.maximumModeJpeg.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
+                                                DiagnosticLine("Maximum-mode RAW", report.maximumModeRaw.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
+                                                DiagnosticLine("Maximum-mode YUV", report.maximumModeYuv.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
+                                                DiagnosticLine("Standard YUV", report.normalYuv.maxByOrNull { it.width.toLong()*it.height }?.let { "${it.width}×${it.height}" } ?: "Not exposed")
+                                                report.physicalModes.forEach { DiagnosticLine("Physical lens", it) }
                                                 DiagnosticLine("Focal lengths", report.focalLengths.joinToString())
                                             }
                                         }
