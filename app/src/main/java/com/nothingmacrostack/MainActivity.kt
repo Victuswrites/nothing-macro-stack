@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
                         val focusValue = remember(maxFocus) { mutableFloatStateOf(maxFocus) }
                         val previewView = remember(rearReport?.id) { FocusCameraView(this@MainActivity, rearReport?.id ?: "") }
                         val bracketStatus = remember { mutableStateOf("READY · WAITING FOR CAPTURE") }
-                        var frameCount by remember { mutableIntStateOf(24) }
+                        var frameCount by remember { mutableIntStateOf(0) }
                         var farFocus by remember(maxFocus) { mutableFloatStateOf(0f) }
 
                         Column(
@@ -194,7 +194,7 @@ class MainActivity : ComponentActivity() {
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                         PresetChip("QUICK", "12 FRAMES", frameCount == 12, Modifier.weight(1f)) { frameCount = 12 }
-                                        PresetChip("BALANCED", "24 FRAMES", frameCount == 24, Modifier.weight(1f)) { frameCount = 24 }
+                                        PresetChip("AUTO", "OPTICAL", frameCount == 0, Modifier.weight(1f)) { frameCount = 0 }
                                         PresetChip("DETAIL", "40 FRAMES", frameCount == 40, Modifier.weight(1f)) { frameCount = 40 }
                                     }
                                     Spacer(Modifier.height(12.dp))
@@ -205,7 +205,7 @@ class MainActivity : ComponentActivity() {
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.fillMaxWidth().height(54.dp)
                                     ) {
-                                        Text("●   CAPTURE $frameCount FRAMES", color = Paper, fontFamily = DotFont, fontSize = 14.sp)
+                                        Text(if (frameCount == 0) "●   CAPTURE AUTO STACK" else "●   CAPTURE $frameCount FRAMES", color = Paper, fontFamily = DotFont, fontSize = 14.sp)
                                     }
                                     Spacer(Modifier.height(8.dp))
                                     Text(bracketStatus.value, color = Muted, fontSize = 10.sp, fontFamily = DotFont)
