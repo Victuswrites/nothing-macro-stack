@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -34,12 +36,12 @@ val downloadDotMatrixFont by tasks.registering {
         val fontFile = fontDir.resolve("dotgothic16.ttf")
         val licenseFile = rawDir.resolve("dotgothic16_license.txt")
         if (!fontFile.exists() || fontFile.length() < 100_000L) {
-            java.net.URL("https://raw.githubusercontent.com/google/fonts/main/ofl/dotgothic16/DotGothic16-Regular.ttf").openStream().use { input ->
+            URL("https://raw.githubusercontent.com/google/fonts/main/ofl/dotgothic16/DotGothic16-Regular.ttf").openStream().use { input ->
                 fontFile.outputStream().use { output -> input.copyTo(output) }
             }
         }
         if (!licenseFile.exists()) {
-            java.net.URL("https://raw.githubusercontent.com/google/fonts/main/ofl/dotgothic16/OFL.txt").openStream().use { input ->
+            URL("https://raw.githubusercontent.com/google/fonts/main/ofl/dotgothic16/OFL.txt").openStream().use { input ->
                 licenseFile.outputStream().use { output -> input.copyTo(output) }
             }
         }
