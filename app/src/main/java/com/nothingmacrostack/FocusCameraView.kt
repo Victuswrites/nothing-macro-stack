@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureFailure
@@ -16,21 +17,27 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Size
 import android.view.Surface
 import android.view.TextureView
-import android.view.TextureView.SurfaceTextureListener
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
-import java.util.ArrayDeque
+import kotlin.math.abs
 
 /**
- * Camera2 rear preview, manual focus, and a basic JPEG focus-bracket capture.
- * Frames are saved individually; focus fusion is a later milestone.
+ * Camera2 preview and sequential JPEG focus bracketing.
+ * A new focus step starts only after the previous JPEG is received and saved.
  */
-class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureListener {
+class FocusCameraView(context: Context, private val requestedCameraId: String) :
+    TextureView(context), TextureView.SurfaceTextureListener {
+
+    private data class PendingFrame(val stackId: String, val number: Int)
+
     private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewRequest: CaptureRequest.Builder? = null
@@ -38,14 +45,15 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
     private var previewSurface: Surface? = null
     private var worker: HandlerThread? = null
     private var handler: Handler? = null
-    private var selectedCameraId: String? = null
     private var focusDistance = 0f
     private var captureInProgress = false
-    private val pendingImageNames = ArrayDeque<Pair<String, Int>>()
+    private var activeCapture: ((String) -> Unit)? = null
+    private var activeStackId: String? = null
+    private var activeTotal = 0
+    private var activeMaxFocus = 0f
+    private val pendingFrames = ArrayDeque<PendingFrame>()
 
-    init {
-        surfaceTextureListener = this
-    }
+    init { surfaceTextureListener = this }
 
     fun setFocusDistance(value: Float) {
         focusDistance = value.coerceAtLeast(0f)
@@ -53,13 +61,12 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
     }
 
     fun captureFocusBracket(maxFocusDistance: Float, frameCount: Int = 5, onStatus: (String) -> Unit) {
-        val safeMax = maxFocusDistance.coerceAtLeast(0f)
-        if (safeMax <= 0f) {
+        if (maxFocusDistance <= 0f) {
             post { onStatus("Manual focus is unavailable on this camera.") }
             return
         }
-        if (frameCount < 2 || frameCount > 12) {
-            post { onStatus("Choose between 2 and 12 frames.") }
+        if (frameCount !in 3..40) {
+            post { onStatus("Choose between 3 and 40 frames.") }
             return
         }
         handler?.post {
@@ -67,7 +74,7 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
             val device = camera
             val reader = imageReader
             if (activeSession == null || device == null || reader == null) {
-                post { onStatus("Camera is not ready yet. Wait for the preview.") }
+                post { onStatus("Camera is not ready. Wait for the preview.") }
                 return@post
             }
             if (captureInProgress) {
@@ -75,103 +82,156 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                 return@post
             }
             captureInProgress = true
-            val stackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-            synchronized(pendingImageNames) { pendingImageNames.clear() }
-            post { onStatus("Starting $frameCount-frame focus bracket…") }
-            captureNextFrame(activeSession, device, reader, safeMax, frameCount, 0, stackId, onStatus)
+            activeCapture = onStatus
+            activeTotal = frameCount
+            activeMaxFocus = maxFocusDistance
+            activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+            pendingFrames.clear()
+            post { onStatus("Starting " + frameCount + "-frame bracket. Keep the phone still.") }
+            captureNextFrame(activeSession, device, reader, 0)
         }
     }
 
-    private fun captureNextFrame(
-        activeSession: CameraCaptureSession,
-        device: CameraDevice,
-        reader: ImageReader,
-        maxFocus: Float,
-        total: Int,
-        index: Int,
-        stackId: String,
-        onStatus: (String) -> Unit
-    ) {
-        if (index >= total) {
+    private fun captureNextFrame(activeSession: CameraCaptureSession, device: CameraDevice, reader: ImageReader, index: Int) {
+        if (!captureInProgress) return
+        if (index >= activeTotal) {
             captureInProgress = false
-            post { onStatus("Capture sequence finished. Check Pictures/NothingMacroStack for the JPEG frames.") }
+            val callback = activeCapture
+            activeCapture = null
+            callback?.let { post { it("Complete: " + activeTotal + " JPEG frames saved in Pictures/NothingMacroStack.") } }
             return
         }
 
-        val distance = maxFocus * index.toFloat() / (total - 1).toFloat()
+        val stackId = activeStackId ?: return abortCapture("Capture project was lost.")
+        val requestedDistance = activeMaxFocus * index.toFloat() / (activeTotal - 1).toFloat()
         try {
-            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(reader.surface)
-                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                set(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.JPEG_ORIENTATION, 0)
-            }.build()
-
-            synchronized(pendingImageNames) { pendingImageNames.addLast(stackId to (index + 1)) }
-            activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
+            val builder = previewRequest ?: return abortCapture("Preview request is unavailable.")
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
+            var triggered = false
+            activeSession.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
                     result: android.hardware.camera2.TotalCaptureResult
                 ) {
-                    post { onStatus("Captured focus frame ${index + 1} of $total…") }
-                    handler?.postDelayed({
-                        captureNextFrame(activeSession, device, reader, maxFocus, total, index + 1, stackId, onStatus)
-                    }, 300L)
-                }
-
-                override fun onCaptureFailed(
-                    session: CameraCaptureSession,
-                    request: CaptureRequest,
-                    failure: CaptureFailure
-                ) {
-                    captureInProgress = false
-                    synchronized(pendingImageNames) { pendingImageNames.removeLastOccurrence(stackId to (index + 1)) }
-                    post { onStatus("Capture failed at frame ${index + 1}. Try again.") }
+                    if (triggered || !captureInProgress) return
+                    val reported = result.get(CaptureRequest.LENS_FOCUS_DISTANCE)
+                    if (reported != null && abs(reported - requestedDistance) <= maxOf(0.15f, activeMaxFocus * 0.04f)) {
+                        triggered = true
+                        handler?.removeCallbacksAndMessages("focus-step-" + index)
+                        captureStill(activeSession, device, reader, stackId, index, requestedDistance, reported)
+                    }
                 }
             }, handler)
-        } catch (_: Exception) {
-            captureInProgress = false
-            synchronized(pendingImageNames) { pendingImageNames.removeLastOccurrence(stackId to (index + 1)) }
-            post { onStatus("Could not start focus capture. Reopen the camera and try again.") }
+            // Bounded fallback for HALs that do not echo the focus value in capture results.
+            handler?.postAtTime({
+                if (captureInProgress && !triggered) {
+                    triggered = true
+                    captureStill(activeSession, device, reader, stackId, index, requestedDistance, requestedDistance)
+                }
+            }, "focus-step-" + index, SystemClock.uptimeMillis() + 900L)
+        } catch (e: Exception) {
+            abortCapture("Could not set focus for frame " + (index + 1) + ": " + (e.message ?: "camera error"))
+        }
+    }
+
+    private fun captureStill(
+        activeSession: CameraCaptureSession,
+        device: CameraDevice,
+        reader: ImageReader,
+        stackId: String,
+        index: Int,
+        requestedDistance: Float,
+        reportedDistance: Float
+    ) {
+        if (!captureInProgress || pendingFrames.any { it.number == index + 1 }) return
+        try {
+            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.JPEG_ORIENTATION, 0)
+            }.build()
+            pendingFrames.addLast(PendingFrame(stackId, index + 1))
+            val callback = activeCapture
+            callback?.let {
+                post {
+                    it("Capturing " + (index + 1) + "/" + activeTotal +
+                        " · requested " + String.format(Locale.US, "%.2f", requestedDistance) +
+                        " D / reported " + String.format(Locale.US, "%.2f", reportedDistance) + " D")
+                }
+            }
+            activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+                    pendingFrames.removeLastOccurrence(PendingFrame(stackId, index + 1))
+                    abortCapture("Camera rejected frame " + (index + 1) + ". Earlier frames are preserved.")
+                }
+            }, handler)
+            handler?.postDelayed({
+                if (captureInProgress && pendingFrames.any { it.number == index + 1 }) {
+                    pendingFrames.removeLastOccurrence(PendingFrame(stackId, index + 1))
+                    abortCapture("Timed out waiting for frame " + (index + 1) + ". Earlier frames are preserved.")
+                }
+            }, 10_000L)
+        } catch (e: Exception) {
+            abortCapture("Could not capture frame " + (index + 1) + ": " + (e.message ?: "camera error"))
+        }
+    }
+
+    private fun onJpegAvailable(reader: ImageReader) {
+        val image = try { reader.acquireNextImage() } catch (_: Exception) { null } ?: return
+        try {
+            val frame = pendingFrames.pollFirst() ?: return
+            val buffer = image.planes[0].buffer
+            val bytes = ByteArray(buffer.remaining())
+            buffer.get(bytes)
+            saveJpeg(bytes, frame.stackId, frame.number)
+            val callback = activeCapture
+            callback?.let { post { it("Saved frame " + frame.number + "/" + activeTotal + ".") } }
+            handler?.post {
+                val active = session
+                val device = camera
+                val currentReader = imageReader
+                if (active != null && device != null && currentReader != null) {
+                    captureNextFrame(active, device, currentReader, frame.number)
+                }
+            }
+        } catch (e: Exception) {
+            abortCapture("Could not save captured frame: " + (e.message ?: "storage error"))
+        } finally {
+            image.close()
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun openRearCamera() {
         if (camera != null || !isAvailable) return
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) !=
-            PackageManager.PERMISSION_GRANTED) return
-
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val id = selectedCameraId ?: manager.cameraIdList.firstOrNull { cameraId ->
-            manager.getCameraCharacteristics(cameraId)
-                .get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
-                android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
-        } ?: return
-        selectedCameraId = id
-
+        if (!manager.cameraIdList.contains(requestedCameraId)) {
+            post { abortCapture("Selected camera is no longer available.") }
+            return
+        }
         if (worker == null) {
             worker = HandlerThread("MacroCameraPreview").also { it.start() }
             handler = Handler(worker!!.looper)
         }
-
-        manager.openCamera(id, object : CameraDevice.StateCallback() {
+        manager.openCamera(requestedCameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
                 camera = device
                 createPreviewSession()
             }
-
             override fun onDisconnected(device: CameraDevice) {
                 device.close()
                 if (camera === device) camera = null
+                abortCapture("Camera disconnected.")
             }
-
             override fun onError(device: CameraDevice, error: Int) {
                 device.close()
                 if (camera === device) camera = null
+                abortCapture("Camera error (" + error + ").")
             }
         }, handler)
     }
@@ -179,27 +239,17 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
     private fun createPreviewSession() {
         val device = camera ?: return
         val texture = surfaceTexture ?: return
-        val targetWidth = if (width > 0) width else 1080
-        val targetHeight = if (height > 0) height else 1440
-        texture.setDefaultBufferSize(targetWidth, targetHeight)
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val characteristics = manager.getCameraCharacteristics(requestedCameraId)
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val jpegSize = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)
+            ?.maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+        texture.setDefaultBufferSize(if (width > 0) width else 1080, if (height > 0) height else 1440)
         val preview = Surface(texture)
         previewSurface = preview
-
-        val reader = ImageReader.newInstance(4080, 3072, android.graphics.ImageFormat.JPEG, 3)
+        val reader = ImageReader.newInstance(jpegSize.width, jpegSize.height, android.graphics.ImageFormat.JPEG, 2)
         imageReader = reader
-        reader.setOnImageAvailableListener({ source ->
-            val image = source.acquireNextImage() ?: return@setOnImageAvailableListener
-            try {
-                val buffer = image.planes[0].buffer
-                val bytes = ByteArray(buffer.remaining())
-                buffer.get(bytes)
-                val imageName = synchronized(pendingImageNames) { if (pendingImageNames.isEmpty()) null else pendingImageNames.removeFirst() }
-                if (imageName != null) saveJpeg(bytes, imageName.first, imageName.second)
-            } finally {
-                image.close()
-            }
-        }, handler)
-
+        reader.setOnImageAvailableListener({ source -> onJpegAvailable(source) }, handler)
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(preview)
@@ -207,57 +257,65 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             previewRequest = builder
-
             device.createCaptureSession(listOf(preview, reader.surface), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
-                    if (camera !== device) {
-                        configured.close()
-                        return
-                    }
+                    if (camera !== device) { configured.close(); return }
                     session = configured
                     updatePreview()
                 }
-
                 override fun onConfigureFailed(failed: CameraCaptureSession) {
                     reader.close()
                     preview.release()
+                    abortCapture("Camera session failed at " + jpegSize.width + "×" + jpegSize.height + ".")
                 }
             }, handler)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             reader.close()
             preview.release()
+            abortCapture("Could not configure camera output: " + (e.message ?: "unsupported stream size"))
         }
     }
 
     private fun saveJpeg(bytes: ByteArray, stackId: String, frameNumber: Int) {
-        try {
-            val resolver = context.contentResolver
-            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "NMS_${stackId}_F${frameNumber.toString().padStart(2, '0')}.jpg")
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/NothingMacroStack/" + stackId)
-                }
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "NMS_" + stackId + "_F" + frameNumber.toString().padStart(2, '0') + ".jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/NothingMacroStack/" + stackId)
             }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-            resolver.openOutputStream(uri)?.use { it.write(bytes) }
-        } catch (_: Exception) {
-            // Capture callback still reports the camera result; storage errors are device-dependent.
+        }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("MediaStore could not create a frame file.")
+        try {
+            context.contentResolver.openOutputStream(uri)?.use { output ->
+                output.write(bytes)
+                output.flush()
+            } ?: error("MediaStore could not open the frame file.")
+        } catch (e: Exception) {
+            context.contentResolver.delete(uri, null, null)
+            throw e
         }
     }
 
     private fun updatePreview() {
-        val activeSession = session ?: return
+        val active = session ?: return
         val builder = previewRequest ?: return
         try {
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
-            activeSession.setRepeatingRequest(builder.build(), null, handler)
+            active.setRepeatingRequest(builder.build(), null, handler)
         } catch (_: Exception) { }
     }
 
-    private fun closeCamera() {
+    private fun abortCapture(message: String) {
         captureInProgress = false
+        pendingFrames.clear()
+        val callback = activeCapture
+        activeCapture = null
+        callback?.let { post { it(message) } }
+    }
+
+    private fun closeCamera() {
+        abortCapture("Camera preview closed.")
         try { session?.stopRepeating() } catch (_: Exception) { }
         session?.close()
         session = null
@@ -274,16 +332,8 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
         handler = null
     }
 
-    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
-        openRearCamera()
-    }
-
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) { openRearCamera() }
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
-
-    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-        closeCamera()
-        return true
-    }
-
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { closeCamera(); return true }
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 }
