@@ -3,7 +3,6 @@ package com.nothingmacrostack
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.net.Uri
@@ -18,12 +17,16 @@ import kotlin.math.max
 data class FusionResult(val uri: Uri, val width: Int, val height: Int, val frameCount: Int)
 
 /**
- * Memory-bounded on-device MVP focus fusion.
+ * Memory-bounded focus fusion.
  *
- * Frames are decoded and analysed one at a time. This avoids keeping every
- * full proxy, RGB array and luminance map alive together. Alignment is a
- * bounded translation-only search; focus selection uses a local Laplacian
- * energy score. Output is a 2048px proxy, not a full-resolution master.
+ * Focus is measured over a spatial neighbourhood instead of independently
+ * at each pixel. Separable smoothing of the focus score makes the selected
+ * frame map more spatially coherent and reduces the noisy, patchy switching
+ * that produced the previous smeared-looking output. The selected source
+ * pixels themselves are preserved; we do not average misregistered frames.
+ *
+ * Alignment remains a limited translation-only proxy alignment and the
+ * output is currently capped at 2048 px. These are known limitations.
  */
 object StackFusion {
     private const val MAX_PROXY_SIDE = 2048
@@ -33,7 +36,7 @@ object StackFusion {
             runCatching {
                 require(sources.size >= 2) { "A focus stack needs at least two frames." }
 
-                var reference = decodeProxy(context, sources.first(), MAX_PROXY_SIDE)
+                val reference = decodeProxy(context, sources.first(), MAX_PROXY_SIDE)
                     ?: error("Could not read the first source frame.")
                 val width = reference.width
                 val height = reference.height
@@ -49,17 +52,19 @@ object StackFusion {
                     processed++
 
                     for (uri in sources.drop(1)) {
-                        var candidate = decodeProxy(context, uri, MAX_PROXY_SIDE)
-                            ?: continue
+                        var candidate = decodeProxy(context, uri, MAX_PROXY_SIDE) ?: continue
                         try {
                             if (candidate.width != width || candidate.height != height) {
                                 candidate = centerCrop(candidate, width, height)
                             }
                             val aligned = alignTranslation(reference, candidate)
                             if (aligned !== candidate && !candidate.isRecycled) candidate.recycle()
-                            updateFocusMap(aligned, width, height, bestScores, bestPixels, isFirstFrame = false)
-                            processed++
-                            if (!aligned.isRecycled) aligned.recycle()
+                            try {
+                                updateFocusMap(aligned, width, height, bestScores, bestPixels, isFirstFrame = false)
+                                processed++
+                            } finally {
+                                if (!aligned.isRecycled) aligned.recycle()
+                            }
                         } catch (e: Exception) {
                             if (!candidate.isRecycled) candidate.recycle()
                             throw e
@@ -82,7 +87,7 @@ object StackFusion {
                             ?: error("Could not create the output image.")
                         try {
                             context.contentResolver.openOutputStream(uri)?.use {
-                                check(output.compress(Bitmap.CompressFormat.JPEG, 96, it)) {
+                                check(output.compress(Bitmap.CompressFormat.JPEG, 98, it)) {
                                     "Could not encode the fused image."
                                 }
                             } ?: error("Could not write the output image.")
@@ -117,25 +122,48 @@ object StackFusion {
                 ((c and 255) * 0.114f)
         }
 
+        // Raw Laplacian energy: high values indicate fine local detail.
+        val raw = FloatArray(pixels.size)
         for (y in 1 until height - 1) {
             val row = y * width
             for (x in 1 until width - 1) {
                 val i = row + x
-                val center = luminance[i]
-                val laplacian = abs(
-                    4f * center - luminance[i - 1] - luminance[i + 1] -
+                raw[i] = abs(
+                    4f * luminance[i] - luminance[i - 1] - luminance[i + 1] -
                         luminance[i - width] - luminance[i + width]
                 )
-                val gradientX = abs(luminance[i + 1] - luminance[i - 1])
-                val gradientY = abs(luminance[i + width] - luminance[i - width])
-                val score = laplacian + 0.20f * (gradientX + gradientY)
+            }
+        }
+
+        // Separable 5x5 box average. This judges a small neighbourhood rather
+        // than allowing one noisy pixel to win independently.
+        val radius = 2
+        val horizontal = FloatArray(pixels.size)
+        for (y in 1 until height - 1) {
+            val row = y * width
+            for (x in radius until width - radius) {
+                var sum = 0f
+                for (k in -radius..radius) sum += raw[row + x + k]
+                horizontal[row + x] = sum / 5f
+            }
+        }
+
+        for (y in radius until height - radius) {
+            val row = y * width
+            for (x in radius until width - radius) {
+                var score = 0f
+                for (k in -radius..radius) score += horizontal[(y + k) * width + x]
+                score /= 5f
+                val i = row + x
                 if (score > bestScores[i]) {
                     bestScores[i] = score
                     bestPixels[i] = pixels[i]
                 }
             }
         }
-        // The reference frame supplies the one-pixel outer border.
+
+        // Keep borders from the reference frame; the valid interior is
+        // selected using neighbourhood-supported focus scores.
         if (isFirstFrame) {
             for (x in 0 until width) {
                 bestPixels[x] = pixels[x]
