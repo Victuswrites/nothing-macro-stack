@@ -2,6 +2,7 @@ package com.nothingmacrostack
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -59,6 +60,10 @@ private val DotFont by lazy { FontFamily(Font(com.nothingmacrostack.R.font.dotgo
 
 class MainActivity : ComponentActivity() {
     private var cameraGranted by mutableStateOf(false)
+    private var mediaAccessGranted by mutableStateOf(false)
+    private val mediaPermissionRequest = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> mediaAccessGranted = granted }
     private val permissionRequest = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> cameraGranted = granted }
@@ -67,6 +72,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         cameraGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+        val mediaPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+            else Manifest.permission.READ_EXTERNAL_STORAGE
+        mediaAccessGranted = ContextCompat.checkSelfPermission(this, mediaPermission) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!mediaAccessGranted) window.decorView.post { mediaPermissionRequest.launch(mediaPermission) }
         window.statusBarColor = android.graphics.Color.rgb(9, 10, 12)
         window.navigationBarColor = android.graphics.Color.rgb(9, 10, 12)
         setContent {
@@ -196,7 +206,7 @@ class MainActivity : ComponentActivity() {
                                 }
                                 1 -> {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        MacroGallery(this@MainActivity)
+                                        MacroGallery(this@MainActivity, mediaAccessGranted)
                                     }
                                 }
                                 else -> {
@@ -249,6 +259,10 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         cameraGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        val mediaPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+            else Manifest.permission.READ_EXTERNAL_STORAGE
+        mediaAccessGranted = ContextCompat.checkSelfPermission(this, mediaPermission) ==
             PackageManager.PERMISSION_GRANTED
     }
 }
