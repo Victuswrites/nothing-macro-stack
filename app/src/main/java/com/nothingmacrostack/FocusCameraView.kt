@@ -9,6 +9,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.os.Build
@@ -118,7 +119,7 @@ class FocusCameraView(context: Context) : TextureView(context), SurfaceTextureLi
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
-                    failure: CameraCaptureSession.CaptureFailure
+                    failure: CaptureFailure
                 ) {
                     captureInProgress = false
                     post { onStatus("Capture failed at frame ${index + 1}. Try again.") }
