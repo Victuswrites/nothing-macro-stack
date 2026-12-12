@@ -29,4 +29,28 @@ object FocusStackPlan {
             if (i == frameCount - 1) near else far + (near - far) * i / (frameCount - 1)
         }
     }
+    data class OpticalPlan(val frameCount: Int, val requiredFrames: Int?, val limited: Boolean)
+
+    /**
+     * Approximate focus overlap from a thin-lens defocus model.
+     * Diopter spacing is estimated from focal length, f-number and a
+     * two-pixel circle of confusion. Actual close-focus optics and lens
+     * calibration can differ: this is a planning estimate, not a DOF guarantee.
+     */
+    fun opticalPlan(far: Float, near: Float, focalLengthMm: Float?,
+        aperture: Float?, pixelPitchMm: Float?): OpticalPlan {
+        require(far.isFinite() && near.isFinite() && far >= 0f && near > far)
+        if (focalLengthMm == null || aperture == null || pixelPitchMm == null ||
+            !focalLengthMm.isFinite() || !aperture.isFinite() || !pixelPitchMm.isFinite() ||
+            focalLengthMm <= 0f || aperture <= 0f || pixelPitchMm <= 0f)
+            return OpticalPlan(40, null, true)
+        val f = focalLengthMm.toDouble()
+        // One-sided defocus tolerance in diopters, with a conservative
+        // 25% margin and a cap on spacing for short focal lengths.
+        val step = (1000.0 * aperture * (2.0 * pixelPitchMm) / (f*f) * 0.75)
+            .coerceIn(0.005, 0.5)
+        val required = (kotlin.math.ceil((near-far)/step).toInt()+1).coerceAtLeast(3)
+        return OpticalPlan(required.coerceIn(3,40), required, required>40)
+    }
+
 }
