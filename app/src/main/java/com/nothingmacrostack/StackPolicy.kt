@@ -32,15 +32,18 @@ internal fun <T> fullBracket(frames: List<T>, limit: Int = 64): List<T> {
 internal class FocusGate(private val target: Float, private val tolerance: Float,
     private val previous: Float?, private val delayMs: Long) {
     private var start = 0L
+    private var lastTime = Long.MIN_VALUE
     private var samples = 0
     private var anchor = 0f
     fun settled(actual: Float?, moving: Boolean, timeNs: Long): Boolean {
+        if (timeNs <= lastTime) samples = 0
+        lastTime = timeNs
         if (moving || actual == null || !actual.isFinite() || abs(actual - target) > tolerance ||
             (previous != null && actual <= previous)) {
             samples = 0
             return false
         }
-        if (samples == 0 || timeNs < start || abs(actual - anchor) > tolerance * .5f) {
+        if (samples == 0 || abs(actual - anchor) > tolerance * .5f) {
             start = timeNs
             anchor = actual
             samples = 0

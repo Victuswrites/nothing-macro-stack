@@ -364,7 +364,7 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
     }
 
     private fun captureNextFrame(activeSession: CameraCaptureSession, device: CameraDevice, reader: ImageReader, index: Int) {
-        if (!captureInProgress) return
+        if (released || !captureInProgress) return
         if (stopping && index < activeTotal) {
             abortCapture("Stopped · $index frames saved")
             return
@@ -438,7 +438,7 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         requestedDistance: Float,
         reportedDistance: Float
     ) {
-        if (stopping) return
+        if (released || stopping) return
         if (!captureInProgress || pendingFrames.any { it.number == index + 1 }) return
         try {
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -527,7 +527,7 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
 
     @SuppressLint("MissingPermission")
     private fun openRearCamera() {
-        if (camera != null || !isAvailable) return
+        if (closing || camera != null || !isAvailable) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         if (!manager.cameraIdList.contains(requestedCameraId)) {
@@ -858,8 +858,9 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         }
     }
 
+    private var closing = false
+
     private fun closeCamera() {
-        released = true
         torchOn = false
         connected = false
         progress = null
@@ -876,10 +877,6 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         configuredResolution = "Not configured"
         previewSurface?.release()
         previewSurface = null
-        worker?.quitSafely()
-        try { worker?.join() } catch (_: InterruptedException) { }
-        worker = null
-        handler = null
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
@@ -889,6 +886,34 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         }
     }
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = fitPreview()
-    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { closeCamera(); return true }
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        val queue = handler ?: return true
+        if (closing) return true
+        released = true
+        closing = true
+        connected = false
+        val thread = worker
+        val main = Handler(android.os.Looper.getMainLooper())
+        // The camera queue may still be writing a large JPEG. Never join it
+        // on the UI thread or close its ImageReader while it owns a buffer.
+        val cleanup = Runnable {
+            try {
+                closeCamera()
+            } finally {
+                surface.release()
+                thread?.quitSafely()
+                main.post {
+                    worker = null
+                    handler = null
+                    closing = false
+                    surfaceTexture?.takeIf { isAvailable && it !== surface }?.let {
+                        onSurfaceTextureAvailable(it, width, height)
+                    }
+                }
+            }
+        }
+        if (!queue.post(cleanup)) cleanup.run()
+        return false
+    }
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 }

@@ -19,11 +19,7 @@ internal object PhotoDecoder {
             val modern = runCatching {
                 val source = ImageDecoder.createSource(context.contentResolver, uri)
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    var sample = 1
-                    while (maxOf(info.size.width / sample, info.size.height / sample) > maxSide) {
-                        sample *= 2
-                    }
-                    decoder.setTargetSampleSize(sample)
+                    decoder.setTargetSampleSize(sampleFor(info.size.width, info.size.height, maxSide))
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 }
             }.getOrNull()
@@ -32,15 +28,11 @@ internal object PhotoDecoder {
 
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return null
+            // Bounds-only decoding deliberately returns null, even on success.
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            input.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-            var sample = 1
-            while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > maxSide) {
-                sample *= 2
-            }
+            val sample = sampleFor(bounds.outWidth, bounds.outHeight, maxSide)
             val options = BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -49,5 +41,15 @@ internal object PhotoDecoder {
                 BitmapFactory.decodeStream(it, null, options)
             }
         }.getOrNull()
+    }
+
+    internal fun sampleFor(width: Int, height: Int, maxSide: Int): Int {
+        require(width > 0 && height > 0 && maxSide > 0)
+        var sample = 1
+        while (maxOf(width, height) > maxSide.toLong() * sample) {
+            require(sample <= Int.MAX_VALUE / 2)
+            sample *= 2
+        }
+        return sample
     }
 }
