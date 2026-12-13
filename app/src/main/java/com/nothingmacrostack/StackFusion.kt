@@ -89,7 +89,9 @@ object StackFusion {
             }
         }
         require(frames.size >= 2) { "Not enough frames aligned reliably. Hold the camera steadier and retry." }
-        val crop = commonCrop(frames.map { it.transform }, w, h)
+        val overlap = commonCrop(frames.map { it.transform }, w, h)
+        val square = centerSquare(overlap.width, overlap.height)
+        val crop = Crop(overlap.left + square.left, overlap.top + square.top, square.side, square.side)
         require(crop.width >= w * 0.65 && crop.height >= h * 0.65) {
             "The photographs move too much to produce a reliable stack."
         }
@@ -126,8 +128,9 @@ object StackFusion {
         val outputWidth: Int
         val outputHeight: Int
         try {
-            outputWidth = (sizing.width.toDouble() * crop.width / w).roundToInt().coerceAtLeast(1)
-            outputHeight = (sizing.height.toDouble() * crop.height / h).roundToInt().coerceAtLeast(1)
+            outputWidth = (min(sizing.width.toDouble() / w, sizing.height.toDouble() / h) * crop.width)
+                .roundToInt().coerceAtLeast(1)
+            outputHeight = outputWidth
         } finally {
             sizing.recycle()
         }

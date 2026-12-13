@@ -8,6 +8,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.graphics.Bitmap
+import android.graphics.BitmapRegionDecoder
+import android.media.ExifInterface
 import android.graphics.BitmapFactory
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -379,12 +382,13 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             check(bounds.outWidth > 0 && bounds.outHeight > 0) { "Invalid JPEG returned by camera." }
-            val measured = String.format(Locale.US, "%d×%d / %.1f MP", bounds.outWidth, bounds.outHeight,
-                bounds.outWidth.toLong() * bounds.outHeight / 1e6)
+            val square = centerSquare(bounds.outWidth, bounds.outHeight)
+            val measured = String.format(Locale.US, "%d×%d source · %d×%d / %.1f MP saved",
+                bounds.outWidth, bounds.outHeight, square.side, square.side, square.side.toLong() * square.side / 1e6)
             if (actualResolution.isNotEmpty() && measured != actualResolution)
                 error("Camera changed JPEG dimensions during the bracket.")
             actualResolution = measured
-            saveJpeg(bytes, frame.stackId, frame.number)
+            saveJpeg(bytes, frame.stackId, frame.number, square, bounds.outWidth == bounds.outHeight)
             val callback = activeCapture
             callback?.let { post { it("Saved frame " + frame.number + "/" + activeTotal + " · " + measured) } }
             handler?.post {
@@ -584,7 +588,28 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         }
     }
 
-    private fun saveJpeg(bytes: ByteArray, stackId: String, frameNumber: Int) {
+    @Suppress("DEPRECATION")
+    private fun writeSquare(bytes: ByteArray, region: SquareRegion, output: java.io.OutputStream) {
+        // Decode only the center region, never a full 50 MP bitmap plus a second crop.
+        val decoder = BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
+            ?: error("Cannot read camera JPEG.")
+        val rect = android.graphics.Rect(region.left, region.top,
+            region.left + region.side, region.top + region.side)
+        val bitmap = try {
+            decoder.decodeRegion(rect, BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 })
+                ?: error("Cannot decode square region.")
+        } finally {
+            decoder.recycle()
+        }
+        try {
+            check(bitmap.width == region.side && bitmap.height == region.side)
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 100, output)) { "Square JPEG encoding failed." }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun saveJpeg(bytes: ByteArray, stackId: String, frameNumber: Int, square: SquareRegion, isSquareSource: Boolean) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "NMS_" + stackId + "_F" + frameNumber.toString().padStart(2, '0') + ".jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -597,13 +622,34 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             ?: error("MediaStore could not create a frame file.")
         try {
             context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write(bytes)
+                if (isSquareSource) {
+                    output.write(bytes)
+                } else {
+                    writeSquare(bytes, square, output)
+                }
                 output.flush()
             } ?: error("MediaStore could not open the frame file.")
+            if (!isSquareSource) {
+                // Camera2 may encode rotation as an EXIF tag instead of rotating the pixels.
+                val source = ExifInterface(bytes.inputStream())
+                context.contentResolver.openFileDescriptor(uri, "rw")?.use { file ->
+                    val target = ExifInterface(file.fileDescriptor)
+                    for (tag in listOf(ExifInterface.TAG_ORIENTATION, ExifInterface.TAG_DATETIME,
+                        ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_FOCAL_LENGTH,
+                        ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_EXPOSURE_TIME,
+                        ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_ISO_SPEED_RATINGS)) {
+                        source.getAttribute(tag)?.let { target.setAttribute(tag, it) }
+                    }
+                    target.saveAttributes()
+                } ?: error("Could not preserve frame orientation.")
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                 check(context.contentResolver.update(uri, ready, null, null) > 0) { "Could not publish JPEG." }
             }
+        } catch (e: OutOfMemoryError) {
+            context.contentResolver.delete(uri, null, null)
+            error("Insufficient memory for a native square crop.")
         } catch (e: Exception) {
             context.contentResolver.delete(uri, null, null)
             throw e

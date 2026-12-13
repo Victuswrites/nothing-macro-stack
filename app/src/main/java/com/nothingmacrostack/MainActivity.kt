@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -144,7 +146,7 @@ class MainActivity : ComponentActivity() {
                             when (selectedTab) {
                                 0 -> {
                                     Box(
-                                        Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(22.dp))
+                                        Modifier.fillMaxWidth().weight(1f).wrapContentSize(Alignment.Center).aspectRatio(1f).clip(RoundedCornerShape(22.dp))
                                             .background(Color(0xFF101216)).border(1.dp, PanelRaised, RoundedCornerShape(22.dp))
                                     ) {
                                         if (rearReport != null) {
@@ -161,11 +163,11 @@ class MainActivity : ComponentActivity() {
                                             Row(Modifier.align(Alignment.TopStart).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 Text("●", color = SignalRed, fontSize = 10.sp)
                                                 Spacer(Modifier.width(6.dp))
-                                                Text("LIVE VIEW  /  ${previewView.zoomLabel}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
+                                                Text("1:1  /  ${previewView.zoomLabel}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
                                             }
                                             Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
                                                 Text("REAR CAMERA  /  ID ${rearReport.id}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
-                                                Text(rearReport.jpegSizes.firstOrNull()?.let { "ADVERTISED: ${it.width} × ${it.height}" } ?: "STILL SIZE UNKNOWN", color = Muted, fontSize = 10.sp)
+                                                Text(rearReport.jpegSizes.firstOrNull()?.let { "SENSOR: ${it.width} × ${it.height}" } ?: "STILL SIZE UNKNOWN", color = Muted, fontSize = 10.sp)
                                             }
                                         } else {
                                             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
