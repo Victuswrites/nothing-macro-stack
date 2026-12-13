@@ -150,3 +150,6 @@ private fun loadMacroPhotos(context: Context): List<GalleryPhoto> {
 
 private fun loadBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? =
     PhotoDecoder.decode(context, uri, maxSide)
+
+internal fun latestMacroThumbnail(context: Context): Bitmap? =
+    loadMacroPhotos(context).firstOrNull()?.let { loadBitmap(context, it.uri, 200) }

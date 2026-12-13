@@ -1,6 +1,11 @@
 package com.nothingmacrostack
 
 import android.Manifest
+import androidx.compose.ui.draw.alpha
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.geometry.Offset
 import android.view.KeyEvent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -54,10 +59,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 
-private val Ink = Color(0xFF090A0C)
+private val Ink = Color(0xFF0E0E10)
 private val Panel = Color(0xFF15171B)
 private val PanelRaised = Color(0xFF202329)
-private val SignalRed = Color(0xFFE5222B)
+private val SignalRed = Color(0xFFF12C23)
 private val Paper = Color(0xFFF4F4F1)
 private val Muted = Color(0xFF92969E)
 private val DotFont by lazy { FontFamily(Font(com.nothingmacrostack.R.font.dotgothic16)) }
@@ -136,33 +141,48 @@ class MainActivity : ComponentActivity() {
                         var farFocus by remember(maxFocus) { mutableFloatStateOf(0f) }
 
                         Column(
-                            Modifier.fillMaxSize().background(Ink).padding(horizontal = 18.dp)
+                            Modifier.fillMaxSize().background(Ink).padding(horizontal = 14.dp)
                         ) {
-                            Spacer(Modifier.height(12.dp))
-                            BrandHeader()
-                            Spacer(Modifier.height(18.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    when (selectedTab) { 1 -> "YOUR CAPTURES"; 2 -> "CAMERA SYSTEM"; else -> "MACRO STUDIO" },
-                                    color = Paper, fontFamily = DotFont, fontSize = 21.sp
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Row(
-                                    Modifier.clip(CircleShape).background(Panel).padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(Modifier.size(6.dp).clip(CircleShape).background(if (rearReport != null) SignalRed else Muted))
-                                    Spacer(Modifier.width(7.dp))
-                                    Text(if (rearReport != null) "CAM READY" else "NO CAMERA", color = Muted, fontSize = 10.sp, fontFamily = DotFont)
+                            var settings by remember { mutableStateOf(false) }
+                            var farMode by remember(rearReport?.id) { mutableStateOf(false) }
+                            androidx.activity.compose.BackHandler(selectedTab != 0) { selectedTab = 0 }
+                            Row(Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(if (selectedTab == 2) "CAMERA SYSTEM" else "MACRO STACK",
+                                    Modifier.weight(1f), color = Paper, fontFamily = DotFont, fontSize = 22.sp, letterSpacing = 1.sp)
+                                Box(Modifier.size(48.dp).clip(CircleShape).clickable(onClickLabel = "Camera settings") {
+                                    if (selectedTab == 2) selectedTab = 0 else settings = true
+                                }, contentAlignment = Alignment.Center) {
+                                    Text(if (selectedTab == 2) "×" else "⚙\uFE0E", color = Paper, fontSize = 26.sp)
                                 }
                             }
-                            Spacer(Modifier.height(14.dp))
-
+                            if (settings) androidx.compose.ui.window.Dialog(onDismissRequest = { settings = false }) {
+                                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)
+                                    .verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    Text("STACK SETTINGS", color = Paper, fontFamily = DotFont, fontSize = 18.sp)
+                                    Text("Focus bracket", color = Muted)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        PresetChip("QUICK", "12 FRAMES", frameCount == 12, Modifier.weight(1f)) { frameCount = 12 }
+                                        PresetChip("AUTO", "OPTICAL", frameCount == 0, Modifier.weight(1f)) { frameCount = 0 }
+                                        PresetChip("DETAIL", "40 FRAMES", frameCount == 40, Modifier.weight(1f)) { frameCount = 40 }
+                                    }
+                                    if (rearOptions.size > 1) {
+                                        Button(onClick = { rearIndex = (rearIndex + 1) % rearOptions.size },
+                                            colors = ButtonDefaults.buttonColors(containerColor = PanelRaised),
+                                            modifier = Modifier.fillMaxWidth().height(38.dp)) {
+                                            Text("SWITCH REAR CAMERA · ID ${rearReport?.id ?: "-"}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
+                                        }
+                                    }
+                                    Text("Use the focus target to switch between near and far. Pinch the preview to zoom.", color = Muted, fontSize = 13.sp)
+                                    Text("Camera diagnostics  →", Modifier.clickable { settings = false; selectedTab = 2 }.padding(vertical = 12.dp), color = Paper)
+                                    Button(onClick = { settings = false }, modifier = Modifier.fillMaxWidth(),
+                                        colors = ButtonDefaults.buttonColors(containerColor = SignalRed)) { Text("Done") }
+                                }
+                            }
                             when (selectedTab) {
                                 0 -> {
                                     Box(
-                                        Modifier.fillMaxWidth().weight(1f).wrapContentSize(Alignment.Center).aspectRatio(1f).clip(RoundedCornerShape(22.dp))
-                                            .background(Color(0xFF101216)).border(1.dp, PanelRaised, RoundedCornerShape(22.dp))
+                                        Modifier.fillMaxWidth().weight(1f).wrapContentSize(Alignment.Center).aspectRatio(1f).clip(RoundedCornerShape(14.dp))
+                                            .background(Color(0xFF101216)).border(1.dp, PanelRaised, RoundedCornerShape(14.dp))
                                     ) {
                                         if (rearReport != null) {
                                             key(rearReport.id) {
@@ -172,17 +192,10 @@ class MainActivity : ComponentActivity() {
                                                     update = { }
                                                 )
                                             }
-                                            // Simple framing overlay, intentionally non-interactive.
-                                            Box(Modifier.align(Alignment.Center).size(112.dp).border(1.dp, Color.White.copy(alpha = .65f), RoundedCornerShape(4.dp)))
-                                            Box(Modifier.align(Alignment.Center).size(5.dp).clip(CircleShape).background(SignalRed))
-                                            Row(Modifier.align(Alignment.TopStart).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Text("●", color = SignalRed, fontSize = 10.sp)
-                                                Spacer(Modifier.width(6.dp))
-                                                Text("1:1  /  ${previewView.zoomLabel}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
-                                            }
-                                            Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
-                                                Text("REAR CAMERA  /  ID ${rearReport.id}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
-                                                Text(rearReport.jpegSizes.firstOrNull()?.let { "SENSOR: ${it.width} × ${it.height}" } ?: "STILL SIZE UNKNOWN", color = Muted, fontSize = 10.sp)
+                                            Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween) {
+                                                LensTag("1:1")
+                                                LensTag(previewView.zoomLabel.removePrefix("PINCH  "))
                                             }
                                         } else {
                                             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -191,65 +204,51 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
-                                    Spacer(Modifier.height(13.dp))
-                                    if (rearOptions.size > 1) {
-                                        Button(onClick = { rearIndex = (rearIndex + 1) % rearOptions.size },
-                                            colors = ButtonDefaults.buttonColors(containerColor = PanelRaised),
-                                            modifier = Modifier.fillMaxWidth().height(38.dp)) {
-                                            Text("SWITCH REAR CAMERA · ID ${rearReport?.id ?: "-"}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
-                                        }
+                                    val current = if (farMode) farFocus else focusValue.floatValue
+                                    FocusScale(farMode, current, maxFocus) { value ->
+                                        if (farMode) farFocus = value.coerceAtMost((focusValue.floatValue - .01f).coerceAtLeast(0f))
+                                        else focusValue.floatValue = value.coerceAtLeast((farFocus + .01f).coerceAtMost(maxFocus))
+                                        previewView.setFocusDistance(if (farMode) farFocus else focusValue.floatValue)
                                     }
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("NEAR FOCUS / PREVIEW", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
-                                        Spacer(Modifier.weight(1f))
-                                        Text("${"%.2f".format(focusValue.floatValue)} D", color = Paper, fontFamily = DotFont, fontSize = 12.sp)
-                                    }
-                                    Slider(
-                                        value = focusValue.floatValue.coerceIn(0f, maxFocus.coerceAtLeast(0.01f)),
-                                        onValueChange = { focusValue.floatValue = it; farFocus = farFocus.coerceAtMost(it); previewView.setFocusDistance(it) },
-                                        valueRange = 0f..maxFocus.coerceAtLeast(0.01f),
-                                        enabled = maxFocus > 0f
-                                    )
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("INFINITY", color = Muted, fontSize = 9.sp, fontFamily = DotFont)
-                                        Spacer(Modifier.weight(1f))
-                                        Text("CLOSE", color = Muted, fontSize = 9.sp, fontFamily = DotFont)
-                                    }
-                                    Spacer(Modifier.height(10.dp))
-                                    Text("FAR FOCUS · ${"%.2f".format(farFocus)} D", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
-                                    Slider(value = farFocus.coerceIn(0f, focusValue.floatValue.coerceAtLeast(0.001f)),
-                                        onValueChange = { farFocus = it; previewView.setFocusDistance(it) },
-                                        valueRange = 0f..focusValue.floatValue.coerceAtLeast(0.001f),
-                                        enabled = focusValue.floatValue > 0f)
-                                    Text("STACK PRESET", color = Muted, fontFamily = DotFont, fontSize = 10.sp)
-                                    Spacer(Modifier.height(8.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                        PresetChip("QUICK", "12 FRAMES", frameCount == 12, Modifier.weight(1f)) { frameCount = 12 }
-                                        PresetChip("AUTO", "OPTICAL", frameCount == 0, Modifier.weight(1f)) { frameCount = 0 }
-                                        PresetChip("DETAIL", "40 FRAMES", frameCount == 40, Modifier.weight(1f)) { frameCount = 40 }
-                                    }
-                                    Spacer(Modifier.height(12.dp))
                                     val ready = maxFocus > 0f && rearReport != null && focusValue.floatValue > farFocus
                                     val capture: () -> Unit = {
                                         previewView.captureFocusBracket(maxFocus, frameCount, farFocus, focusValue.floatValue) {
                                             msg -> bracketStatus.value = msg.uppercase()
                                         }
                                     }
-                                    androidx.compose.runtime.SideEffect { remoteCapture = if (ready) capture else null }
+                                    androidx.compose.runtime.SideEffect { remoteCapture = if (ready && !settings) capture else null }
                                     androidx.compose.runtime.DisposableEffect(Unit) {
                                         onDispose { remoteCapture = null }
                                     }
-                                    Button(
-                                        onClick = capture,
-                                        enabled = ready,
-                                        colors = ButtonDefaults.buttonColors(containerColor = SignalRed, disabledContainerColor = PanelRaised),
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier.fillMaxWidth().height(54.dp)
-                                    ) {
-                                        Text(if (frameCount == 0) "●   CAPTURE AUTO STACK" else "●   CAPTURE $frameCount FRAMES", color = Paper, fontFamily = DotFont, fontSize = 14.sp)
+                                    val status = bracketStatus.value
+                                    val thumb by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, mediaAccessGranted, status.startsWith("COMPLETE")) {
+                                        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            runCatching { latestMacroThumbnail(this@MainActivity) }.getOrNull()
+                                        }
                                     }
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(bracketStatus.value, color = Muted, fontSize = 10.sp, fontFamily = DotFont)
+                                    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(92.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(PanelRaised)
+                                            .clickable(onClickLabel = "Open gallery") { selectedTab = 1 }, contentAlignment = Alignment.Center) {
+                                            thumb?.let { androidx.compose.foundation.Image(it.asImageBitmap(), "Latest photo",
+                                                Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
+                                                ?: Text("▧", color = Paper, fontSize = 26.sp)
+                                        }
+                                        Box(Modifier.size(84.dp).clip(CircleShape).border(2.dp, Paper, CircleShape)
+                                            .clickable(enabled = ready, onClickLabel = "Capture focus stack", onClick = capture)
+                                            .padding(8.dp).background(if (ready) SignalRed else PanelRaised, CircleShape))
+                                        Box(Modifier.size(52.dp).clip(CircleShape).clickable(onClickLabel = "Switch focus endpoint") {
+                                            farMode = !farMode
+                                            previewView.setFocusDistance(if (farMode) farFocus else focusValue.floatValue)
+                                        }, contentAlignment = Alignment.Center) {
+                                            FocusTarget(if (farMode) SignalRed else Paper)
+                                        }
+                                    }
+                                    Text(if (!ready) "Manual focus unavailable" else if (status.startsWith("READY"))
+                                        (if (frameCount == 0) "AUTO" else "$frameCount FRAMES") + "   ·   CAMERA ${rearReport?.id}"
+                                        else status, Modifier.fillMaxWidth().height(36.dp).verticalScroll(rememberScrollState()),
+                                        color = Muted, fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 14.sp,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                                 }
                                 1 -> {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -291,15 +290,12 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             }
-
-                            Spacer(Modifier.height(12.dp))
-                            Row(
-                                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).padding(6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                NavItem("CAPTURE", selectedTab == 0, Modifier.weight(1f)) { selectedTab = 0 }
-                                NavItem("GALLERY", selectedTab == 1, Modifier.weight(1f)) { selectedTab = 1 }
-                                NavItem("DIAGNOSTICS", selectedTab == 2, Modifier.weight(1f)) { selectedTab = 2 }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                                for ((index, label) in listOf("CAMERA", "GALLERY").withIndex()) {
+                                    Text(label, Modifier.clickable { selectedTab = index }.padding(horizontal = 18.dp, vertical = 15.dp),
+                                        fontFamily = FontFamily.Monospace, fontSize = 12.sp,
+                                        color = if (selectedTab == index) SignalRed else Paper)
+                                }
                             }
                             Spacer(Modifier.height(8.dp))
                         }
@@ -357,17 +353,6 @@ private fun PresetChip(title: String, sub: String, selected: Boolean, modifier: 
 }
 
 @androidx.compose.runtime.Composable
-private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        modifier = modifier.height(42.dp),
-        shape = RoundedCornerShape(11.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = if (selected) SignalRed else Panel, contentColor = Paper),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 3.dp, vertical = 2.dp)
-    ) { Text(label, fontFamily = DotFont, fontSize = 9.sp, color = if (selected) Paper else Muted) }
-}
-
-@androidx.compose.runtime.Composable
 private fun InfoPanel(title: String, body: String) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, color = SignalRed, fontFamily = DotFont, fontSize = 11.sp)
@@ -380,5 +365,54 @@ private fun DiagnosticLine(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
         Text(value, color = Paper, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+
+@Composable
+private fun LensTag(text: String) {
+    Text(text, Modifier.clip(CircleShape).background(Color.Black.copy(alpha = .63f))
+        .padding(horizontal = 12.dp, vertical = 6.dp), fontFamily = FontFamily.Monospace,
+        color = Paper, fontSize = 12.sp)
+}
+
+@Composable
+private fun FocusScale(far: Boolean, value: Float, limit: Float, change: (Float) -> Unit) {
+    val end = limit.coerceAtLeast(.01f)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 14.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(if (far) "FAR FOCUS" else "NEAR FOCUS", color = Paper, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            Text("%.2f D".format(value), color = Paper, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+        }
+        Box(Modifier.fillMaxWidth().height(52.dp)) {
+            androidx.compose.foundation.Canvas(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
+                for (i in 0..40) {
+                    val x = size.width * i / 40f
+                    val half = if (i % 5 == 0) 14.dp.toPx() else 10.dp.toPx()
+                    drawLine(if (i % 5 == 0) Paper else Muted, Offset(x, center.y-half), Offset(x, center.y+half), 1.dp.toPx())
+                }
+                val x = size.width * (value / end).coerceIn(0f,1f)
+                drawLine(SignalRed, Offset(x,center.y-19.dp.toPx()), Offset(x,center.y+19.dp.toPx()), 3.dp.toPx())
+            }
+            Slider(value = value.coerceIn(0f,end), onValueChange = change, valueRange = 0f..end,
+                enabled = limit > 0f, modifier = Modifier.fillMaxSize().alpha(0f))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("∞", color = Muted, fontSize = 14.sp)
+            Text("NEAR", color = Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+@Composable
+private fun FocusTarget(tint: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(36.dp)) {
+        val stroke = 2.dp.toPx()
+        drawCircle(tint, size.width * .24f, style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
+        for (x in listOf(0f, size.width)) for (y in listOf(0f, size.height)) {
+            val p = Offset(x,y)
+            drawLine(tint, p, Offset(x + (center.x-x)*.57f,y), stroke)
+            drawLine(tint, p, Offset(x,y+(center.y-y)*.57f), stroke)
+        }
     }
 }
