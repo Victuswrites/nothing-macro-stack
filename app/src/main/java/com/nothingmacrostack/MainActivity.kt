@@ -161,7 +161,7 @@ class MainActivity : ComponentActivity() {
                                             Row(Modifier.align(Alignment.TopStart).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 Text("●", color = SignalRed, fontSize = 10.sp)
                                                 Spacer(Modifier.width(6.dp))
-                                                Text("LIVE VIEW", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
+                                                Text("LIVE VIEW  /  ${previewView.zoomLabel}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
                                             }
                                             Column(Modifier.align(Alignment.BottomStart).padding(14.dp)) {
                                                 Text("REAR CAMERA  /  ID ${rearReport.id}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)

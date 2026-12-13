@@ -79,8 +79,11 @@ object StackFusion {
                 val aligned = if (uri == referenceUri) g else warpGray(g, w, h, t)
                 val field = if (uri == referenceUri) null else estimateLocal(referenceRegistration,
                     boxBlur(aligned, w, h, max(3, proxySide / 240)), w, h, checkActive)
-                val corrected = if (field == null) aligned else warpLocal(aligned, w, h, field)
-                frames.add(Frame(uri, t, focusEnergy(corrected, w, h), field))
+                // Measure texture before interpolation blurs candidates but leaves the reference sharp.
+                val energy = focusEnergy(g, w, h)
+                val registered = if (uri == referenceUri) energy else warpGray(energy, w, h, t)
+                val corrected = if (field == null) registered else warpLocal(registered, w, h, field)
+                frames.add(Frame(uri, t, corrected, field))
             } finally {
                 bitmap.recycle()
             }
@@ -144,7 +147,7 @@ object StackFusion {
                 val maskX = IntArray(outputWidth)
                 val fracX = FloatArray(outputWidth)
                 for (x in 0 until outputWidth) {
-                    val px = crop.left + (x + 0.5f) * crop.width / outputWidth
+                    val px = crop.left + (x + 0.5f) * crop.width / outputWidth - 0.5f
                     maskX[x] = px.toInt().coerceIn(0, w - 2)
                     fracX[x] = (px - maskX[x]).coerceIn(0f, 1f)
                 }
@@ -637,8 +640,8 @@ object StackFusion {
         val ty = cy + s * (cx + t.dx + 0.5) - c * (cy + t.dy + 0.5)
         return Matrix().apply {
             setValues(floatArrayOf(
-                (ox * c * sx).toFloat(), (ox * s * sy).toFloat(), (ox * (tx - crop.left)).toFloat(),
-                (-oy * s * sx).toFloat(), (oy * c * sy).toFloat(), (oy * (ty - crop.top)).toFloat(),
+                (ox * c * sx).toFloat(), (ox * s * sy).toFloat(), (ox * (tx + 0.5 - crop.left)).toFloat(),
+                (-oy * s * sx).toFloat(), (oy * c * sy).toFloat(), (oy * (ty + 0.5 - crop.top)).toFloat(),
                 0f, 0f, 1f
             ))
         }

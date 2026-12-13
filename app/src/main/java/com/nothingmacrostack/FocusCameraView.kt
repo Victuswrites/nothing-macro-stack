@@ -1,5 +1,7 @@
 package com.nothingmacrostack
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentValues
@@ -67,6 +69,67 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var jpegMode: JpegMode? = null
     private var activeFocusTolerance = 0.02f
     private val pendingFrames = ArrayDeque<PendingFrame>()
+
+    var zoomLabel by androidx.compose.runtime.mutableStateOf("1.0×")
+        private set
+    private var bufferSize: Size? = null
+    private var sensorDegrees = 0
+    private var ratioZoom = false
+    private var normalArea: android.graphics.Rect? = null
+    private var maximumArea: android.graphics.Rect? = null
+    private var zoomLimit = 1f
+    private var zoom = 1f
+
+    private val pinch = android.view.ScaleGestureDetector(context,
+        object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
+                val factor = detector.scaleFactor
+                handler?.post {
+                    if (!captureInProgress && session != null && factor.isFinite()) {
+                        zoom = (zoom * factor).coerceIn(1f, zoomLimit)
+                        updatePreview()
+                        showZoom()
+                    }
+                }
+                return true
+            }
+        })
+
+    private fun showZoom() {
+        val label = if (zoomLimit > 1f) String.format(Locale.US, "PINCH  %.2f×", zoom) else "1× FIXED"
+        post { zoomLabel = label }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.pointerCount > 1) parent?.requestDisallowInterceptTouchEvent(true)
+        pinch.onTouchEvent(event)
+        return true
+    }
+
+    private fun applyZoom(builder: CaptureRequest.Builder, maximum: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30 && ratioZoom) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        } else {
+            val area = (if (maximum) maximumArea else normalArea) ?: return
+            val dx = (area.width() * (1f - 1f / zoom) / 2).toInt()
+            val dy = (area.height() * (1f - 1f / zoom) / 2).toInt()
+            builder.set(CaptureRequest.SCALER_CROP_REGION, android.graphics.Rect(area).apply { inset(dx, dy) })
+        }
+    }
+
+    private fun fitPreview() {
+        val size = bufferSize ?: return
+        if (width == 0 || height == 0) return
+        val rotation = (display?.rotation ?: 0) * 90
+        val fit = previewFit(size.width, size.height, width, height, sensorDegrees, rotation)
+        val cx = width / 2f
+        val cy = height / 2f
+        setTransform(android.graphics.Matrix().apply {
+            setRotate(-rotation.toFloat(), cx, cy)
+            postScale(fit.first, fit.second, cx, cy)
+        })
+    }
 
     init { surfaceTextureListener = this }
 
@@ -262,6 +325,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         try {
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
+                applyZoom(this, jpegMode?.maximumResolution == true)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                 set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
@@ -407,11 +471,24 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             (sensorOrientation + deviceDegrees) % 360
         }
 
+        sensorDegrees = sensorOrientation
+        normalArea = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        maximumArea = if (Build.VERSION.SDK_INT >= 31)
+            characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION) else null
+        val ratios = if (Build.VERSION.SDK_INT >= 30)
+            characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+        ratioZoom = ratios != null && ratios.upper > 1f
+        zoomLimit = (if (ratioZoom) ratios!!.upper else
+            characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+        val target = candidates.first().size
+        val aspect = target.width.toDouble() / target.height
         val previewSize = map?.getOutputSizes(SurfaceTexture::class.java)?.filter {
             it.width <= 1920 && it.height <= 1080
-        }?.maxByOrNull { it.width.toLong() * it.height }
+        }?.minWithOrNull(compareBy<Size> { kotlin.math.abs(it.width.toDouble() / it.height - aspect) }
+            .thenByDescending { it.width.toLong() * it.height })
             ?: map?.getOutputSizes(SurfaceTexture::class.java)?.minByOrNull { it.width.toLong() * it.height }
             ?: Size(1280, 720)
+        post { bufferSize = previewSize; fitPreview() }
         texture.setDefaultBufferSize(previewSize.width, previewSize.height)
         val preview = Surface(texture)
         previewSurface = preview
@@ -463,6 +540,9 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     session = configured
                     imageReader = reader
                     jpegMode = mode
+                    if (!ratioZoom && (normalArea == null || (mode.maximumResolution && maximumArea == null))) zoomLimit = 1f
+                    zoom = zoom.coerceIn(1f, zoomLimit)
+                    showZoom()
                     configuredResolution = String.format(Locale.US, "%d×%d / %.1f MP", size.width, size.height, size.width.toLong() * size.height / 1e6)
                     updatePreview()
                 }
@@ -544,6 +624,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         val active = session ?: return
         val builder = previewRequest ?: return
         try {
+            applyZoom(builder, false)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
             active.setRepeatingRequest(builder.build(), null, handler)
         } catch (_: Exception) { }
@@ -582,7 +663,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     }
 
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) { openRearCamera() }
-    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = Unit
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = fitPreview()
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { closeCamera(); return true }
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 }
