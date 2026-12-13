@@ -1,7 +1,7 @@
 package com.nothingmacrostack
 
 /**
- * Generates a near-to-far focus bracket in Camera2 diopters.
+ * Generates a far-to-near focus bracket in Camera2 diopters.
  * Zero diopters is infinity; larger values move toward the closest focus.
  */
 object FocusStackPlan {

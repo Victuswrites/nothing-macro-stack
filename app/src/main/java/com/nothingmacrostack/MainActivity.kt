@@ -1,6 +1,19 @@
 package com.nothingmacrostack
 
 import android.Manifest
+import androidx.compose.animation.*
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.graphics.asImageBitmap
@@ -59,16 +72,17 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 
-private val Ink = Color(0xFF0E0E10)
-private val Panel = Color(0xFF15171B)
-private val PanelRaised = Color(0xFF202329)
-private val SignalRed = Color(0xFFF12C23)
-private val Paper = Color(0xFFF4F4F1)
-private val Muted = Color(0xFF92969E)
-private val DotFont by lazy { FontFamily(Font(com.nothingmacrostack.R.font.dotgothic16)) }
+internal val Ink = Color(0xFF0E0E10)
+internal val Panel = Color(0xFF15171B)
+internal val PanelRaised = Color(0xFF202329)
+internal val SignalRed = Color(0xFFF12C23)
+internal val Paper = Color(0xFFF4F4F1)
+internal val Muted = Color(0xFF92969E)
+internal val DotFont by lazy { FontFamily(Font(com.nothingmacrostack.R.font.dotgothic16)) }
 
 class MainActivity : ComponentActivity() {
     private var remoteCapture: (() -> Unit)? = null
+    private var currentCamera: FocusCameraView? = null
     private val shutter = RemoteShutter()
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -103,8 +117,8 @@ class MainActivity : ComponentActivity() {
         window.statusBarColor = android.graphics.Color.rgb(9, 10, 12)
         window.navigationBarColor = android.graphics.Color.rgb(9, 10, 12)
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize(), color = Ink) {
+            MaterialTheme(colorScheme = androidx.compose.material3.darkColorScheme(primary = SignalRed, onPrimary = Paper, surface = Ink)) {
+                Surface(modifier = Modifier.fillMaxSize().background(Ink).systemBarsPadding(), color = Ink) {
                     var selectedTab by remember { mutableIntStateOf(0) }
                     if (!cameraGranted) {
                         Column(
@@ -125,57 +139,63 @@ class MainActivity : ComponentActivity() {
                             ) { Text("ENABLE CAMERA", fontFamily = DotFont, color = Paper) }
                         }
                     } else {
-                        val reports = remember {
-                            runCatching { CameraDiagnostics.inspect(this@MainActivity) }.getOrDefault(emptyList())
-                        }
-                        val rearOptions = remember(reports) { reports.filter { it.facing == "Back" }
-                            .sortedWith(compareByDescending<CameraReport> { (it.minimumFocusDistance ?: 0f) > 0f }
-                                .thenByDescending { it.jpegSizes.firstOrNull()?.let { s -> s.width.toLong() * s.height } ?: 0L }) }
-                        var rearIndex by remember(rearOptions) { mutableIntStateOf(0) }
-                        val rearReport = rearOptions.getOrNull(rearIndex)
-                        val maxFocus = rearReport?.minimumFocusDistance ?: 0f
-                        val focusValue = remember(maxFocus) { mutableFloatStateOf(maxFocus) }
-                        val previewView = remember(rearReport?.id) { FocusCameraView(this@MainActivity, rearReport?.id ?: "") }
-                        val bracketStatus = remember(rearReport?.id) { mutableStateOf("READY · BUTTON OR BLUETOOTH SHUTTER") }
-                        var frameCount by remember { mutableIntStateOf(0) }
-                        var farFocus by remember(maxFocus) { mutableFloatStateOf(0f) }
-
-                        Column(
-                            Modifier.fillMaxSize().background(Ink).padding(horizontal = 14.dp)
-                        ) {
-                            var settings by remember { mutableStateOf(false) }
-                            var farMode by remember(rearReport?.id) { mutableStateOf(false) }
-                            androidx.activity.compose.BackHandler(selectedTab != 0) { selectedTab = 0 }
-                            Row(Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(if (selectedTab == 2) "CAMERA SYSTEM" else "MACRO STACK",
-                                    Modifier.weight(1f), color = Paper, fontFamily = DotFont, fontSize = 22.sp, letterSpacing = 1.sp)
-                                Box(Modifier.size(48.dp).clip(CircleShape).clickable(onClickLabel = "Camera settings") {
-                                    if (selectedTab == 2) selectedTab = 0 else settings = true
-                                }, contentAlignment = Alignment.Center) {
-                                    Text(if (selectedTab == 2) "×" else "⚙\uFE0E", color = Paper, fontSize = 26.sp)
-                                }
+                        val prefs = remember { getSharedPreferences("capture", MODE_PRIVATE) }
+                        var scan by remember { mutableIntStateOf(0) }
+                        val inventory by produceState<List<CameraReport>?>(null, scan) {
+                            value = withContext(Dispatchers.IO) {
+                                runCatching { CameraDiagnostics.inspect(this@MainActivity) }.getOrDefault(emptyList())
                             }
-                            if (settings) androidx.compose.ui.window.Dialog(onDismissRequest = { settings = false }) {
-                                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Panel)
-                                    .verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                    Text("STACK SETTINGS", color = Paper, fontFamily = DotFont, fontSize = 18.sp)
-                                    Text("Focus bracket", color = Muted)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        PresetChip("QUICK", "12 FRAMES", frameCount == 12, Modifier.weight(1f)) { frameCount = 12 }
-                                        PresetChip("AUTO", "OPTICAL", frameCount == 0, Modifier.weight(1f)) { frameCount = 0 }
-                                        PresetChip("DETAIL", "40 FRAMES", frameCount == 40, Modifier.weight(1f)) { frameCount = 40 }
+                        }
+                        val reports = inventory.orEmpty()
+                        val rearOptions = remember(reports) {
+                            reports.filter { it.facing == "Back" && it.jpegSizes.isNotEmpty() }
+                                .sortedWith(compareByDescending<CameraReport> { it.canStack }
+                                    .thenByDescending { it.parentId == null }.thenByDescending { it.megapixels })
+                        }
+                        var chosen by remember { mutableStateOf<String?>(null) }
+                        var reopen by remember { mutableIntStateOf(0) }
+                        val rearReport = rearOptions.firstOrNull { it.id == chosen } ?: rearOptions.firstOrNull()
+                        val primary = rearOptions.firstOrNull()
+                        val macro = rearOptions.filter { it.macroRank(primary) > 0 }
+                            .maxByOrNull { it.macroRank(primary) }
+                        val maxFocus = if (rearReport?.canStack == true) rearReport.minimumFocusDistance ?: 0f else 0f
+                        val focusValue = remember(rearReport?.id) { mutableFloatStateOf(maxFocus) }
+                        val previewView = remember(rearReport?.id, reopen, selectedTab) {
+                            FocusCameraView(this@MainActivity, rearReport)
+                        }
+                        androidx.compose.runtime.DisposableEffect(previewView) {
+                            currentCamera = previewView
+                            onDispose { currentCamera = null }
+                        }
+                        val bracketStatus = remember(previewView) { mutableStateOf("READY") }
+                        var frameCount by remember { mutableIntStateOf(prefs.getInt("frames", 0)) }
+                        var settle by remember { mutableIntStateOf(prefs.getInt("settle", 90)) }
+                        var grid by remember { mutableStateOf(prefs.getBoolean("grid", false)) }
+                        LaunchedEffect(frameCount, settle, grid) {
+                            prefs.edit().putInt("frames", frameCount).putInt("settle", settle).putBoolean("grid", grid).apply()
+                        }
+                        var farFocus by remember(rearReport?.id) { mutableFloatStateOf(0f) }
+                        var settings by remember { mutableStateOf(false) }
+                        var farMode by remember(rearReport?.id) { mutableStateOf(false) }
+                        val progress = previewView.progress
+                        val busy = progress != null
+                        val available = previewView.connected
+                        val ready = available && !busy && rearReport != null && (maxFocus == 0f || focusValue.floatValue > farFocus)
+                        val viewFinder = selectedTab == 0
+                        androidx.activity.compose.BackHandler(!viewFinder || busy) { if (!busy) selectedTab = 0 }
+                        Column(Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+                            Row(Modifier.fillMaxWidth().height(58.dp), verticalAlignment = Alignment.CenterVertically) {
+                                BrandIcon()
+                                Spacer(Modifier.width(10.dp))
+                                Text(if (viewFinder) "MACRO STACK" else "GALLERY", Modifier.weight(1f),
+                                    color = Paper, fontFamily = DotFont, fontSize = 19.sp, letterSpacing = .7.sp)
+                                if (viewFinder) {
+                                    TorchButton(previewView, available && !busy && rearReport?.flash == true)
+                                    IconButton(enabled = !busy, onClick = { settings = true }) {
+                                        Icon(Icons.Outlined.Settings, "Camera settings", tint = Paper)
                                     }
-                                    if (rearOptions.size > 1) {
-                                        Button(onClick = { rearIndex = (rearIndex + 1) % rearOptions.size },
-                                            colors = ButtonDefaults.buttonColors(containerColor = PanelRaised),
-                                            modifier = Modifier.fillMaxWidth().height(38.dp)) {
-                                            Text("SWITCH REAR CAMERA · ID ${rearReport?.id ?: "-"}", color = Paper, fontFamily = DotFont, fontSize = 10.sp)
-                                        }
-                                    }
-                                    Text("Use the focus target to switch between near and far. Pinch the preview to zoom.", color = Muted, fontSize = 13.sp)
-                                    Text("Camera diagnostics  →", Modifier.clickable { settings = false; selectedTab = 2 }.padding(vertical = 12.dp), color = Paper)
-                                    Button(onClick = { settings = false }, modifier = Modifier.fillMaxWidth(),
-                                        colors = ButtonDefaults.buttonColors(containerColor = SignalRed)) { Text("Done") }
+                                } else IconButton(onClick = { selectedTab = 0 }) {
+                                    Icon(Icons.Outlined.Close, "Close gallery", tint = Paper)
                                 }
                             }
                             when (selectedTab) {
@@ -185,12 +205,25 @@ class MainActivity : ComponentActivity() {
                                             .background(Color(0xFF101216)).border(1.dp, PanelRaised, RoundedCornerShape(14.dp))
                                     ) {
                                         if (rearReport != null) {
-                                            key(rearReport.id) {
+                                            key(previewView) {
                                                 AndroidView(
-                                                    factory = { previewView.also { it.setFocusDistance(focusValue.floatValue) } },
+                                                    factory = { previewView.also { it.setFocusDistance(if (farMode) farFocus else focusValue.floatValue) } },
                                                     modifier = Modifier.fillMaxSize(),
                                                     update = { }
                                                 )
+                                            }
+                                            if (grid) FrameGrid()
+                                            Row(Modifier.align(Alignment.TopStart).padding(12.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                LensTag(if (busy) "${progress?.first} / ${progress?.second}"
+                                                    else if (rearReport.id == macro?.id) "MACRO · ${rearReport.id}"
+                                                    else if (maxFocus == 0f) "SINGLE" else if (frameCount == 0) "AUTO" else "$frameCount FRAMES")
+                                                if (previewView.torchOn) LensTag("TORCH")
+                                            }
+                                            if (!available) Column(Modifier.align(Alignment.Center).padding(20.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Text(previewView.cameraStatus, color = Paper, textAlign = TextAlign.Center)
+                                                androidx.compose.material3.TextButton(onClick = { reopen++ }) { Text("Retry") }
                                             }
                                             Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(12.dp),
                                                 horizontalArrangement = Arrangement.SpaceBetween) {
@@ -199,20 +232,24 @@ class MainActivity : ComponentActivity() {
                                             }
                                         } else {
                                             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                                                Text("CAMERA UNAVAILABLE", color = Paper, fontFamily = DotFont)
-                                                Text("Check camera permission and try again.", color = Muted, fontSize = 12.sp)
+                                                Text(if (inventory == null) "CHECKING CAMERAS" else "CAMERA UNAVAILABLE", color = Paper, fontFamily = DotFont)
+                                                if (inventory != null) Text("Check camera permission and try again.", color = Muted, fontSize = 12.sp)
                                             }
                                         }
                                     }
+                                    if (maxFocus > 0f) {
                                     val current = if (farMode) farFocus else focusValue.floatValue
-                                    FocusScale(farMode, current, maxFocus) { value ->
+                                    FocusScale(farMode, current, maxFocus, !busy && available) { value ->
                                         if (farMode) farFocus = value.coerceAtMost((focusValue.floatValue - .01f).coerceAtLeast(0f))
                                         else focusValue.floatValue = value.coerceAtLeast((farFocus + .01f).coerceAtMost(maxFocus))
                                         previewView.setFocusDistance(if (farMode) farFocus else focusValue.floatValue)
                                     }
-                                    val ready = maxFocus > 0f && rearReport != null && focusValue.floatValue > farFocus
+                                    } else if (rearReport != null) {
+                                        Text("Single photo · Manual focus unavailable on this lens",
+                                            color = Muted, modifier = Modifier.padding(vertical = 18.dp), fontSize = 13.sp)
+                                    }
                                     val capture: () -> Unit = {
-                                        previewView.captureFocusBracket(maxFocus, frameCount, farFocus, focusValue.floatValue) {
+                                        previewView.captureFocusBracket(maxFocus, frameCount, farFocus, focusValue.floatValue, settle.toLong()) {
                                             msg -> bracketStatus.value = msg.uppercase()
                                         }
                                     }
@@ -229,23 +266,22 @@ class MainActivity : ComponentActivity() {
                                     Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(92.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(PanelRaised)
-                                            .clickable(onClickLabel = "Open gallery") { selectedTab = 1 }, contentAlignment = Alignment.Center) {
+                                            .clickable(enabled = !busy, onClickLabel = "Open gallery") { selectedTab = 1 }, contentAlignment = Alignment.Center) {
                                             thumb?.let { androidx.compose.foundation.Image(it.asImageBitmap(), "Latest photo",
                                                 Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop) }
                                                 ?: Text("▧", color = Paper, fontSize = 26.sp)
                                         }
-                                        Box(Modifier.size(84.dp).clip(CircleShape).border(2.dp, Paper, CircleShape)
-                                            .clickable(enabled = ready, onClickLabel = "Capture focus stack", onClick = capture)
-                                            .padding(8.dp).background(if (ready) SignalRed else PanelRaised, CircleShape))
-                                        Box(Modifier.size(52.dp).clip(CircleShape).clickable(onClickLabel = "Switch focus endpoint") {
+                                        StackShutter(progress, ready, maxFocus > 0f, capture)
+                                        Box(Modifier.size(52.dp).clip(CircleShape).clickable(enabled = !busy && maxFocus > 0f, onClickLabel = "Switch focus endpoint") {
                                             farMode = !farMode
                                             previewView.setFocusDistance(if (farMode) farFocus else focusValue.floatValue)
                                         }, contentAlignment = Alignment.Center) {
-                                            FocusTarget(if (farMode) SignalRed else Paper)
+                                            FocusTarget(if (maxFocus <= 0f) Muted else if (farMode) SignalRed else Paper)
                                         }
                                     }
-                                    Text(if (!ready) "Manual focus unavailable" else if (status.startsWith("READY"))
-                                        (if (frameCount == 0) "AUTO" else "$frameCount FRAMES") + "   ·   CAMERA ${rearReport?.id}"
+                                    Text(if (!available) previewView.cameraStatus else if (status == "READY")
+                                        (if (maxFocus > 0f) "%.2f – %.2f D".format(farFocus, focusValue.floatValue) else "SINGLE") +
+                                            "   ·   " + previewView.configuredResolution
                                         else status, Modifier.fillMaxWidth().height(36.dp).verticalScroll(rememberScrollState()),
                                         color = Muted, fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 14.sp,
                                         textAlign = androidx.compose.ui.text.style.TextAlign.Center)
@@ -255,54 +291,39 @@ class MainActivity : ComponentActivity() {
                                         MacroGallery(this@MainActivity, mediaAccessGranted)
                                     }
                                 }
-                                else -> {
-                                    Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        if (reports.isEmpty()) InfoPanel("NO CAMERA REPORT", "Android did not return camera capability information.")
-                                        reports.forEach { report ->
-                                            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text("CAMERA ${report.id}  /  ${report.facing.uppercase()}", color = Paper, fontFamily = DotFont, fontSize = 13.sp)
-                                                DiagnosticLine("Hardware level", report.hardwareLevel)
-                                                DiagnosticLine("Sensor pixel array", report.pixelArray)
-                                                DiagnosticLine("Sensor physical size", report.physicalSize)
-                                                DiagnosticLine("Active sensor area", report.activeArray)
-                                                DiagnosticLine("Minimum focus", report.minimumFocusDistance?.let { "$it diopters" } ?: "Not reported")
-                                                DiagnosticLine("Focus calibration", report.focusCalibration)
-                                                DiagnosticLine("Manual sensor", if (report.manualSensor) "SUPPORTED" else "NOT REPORTED")
-                                                DiagnosticLine("AF modes", report.afModes.joinToString())
-                                                DiagnosticLine("Exposure time range", report.exposureTimeRange)
-                                                DiagnosticLine("ISO range", report.sensitivityRange)
-                                                DiagnosticLine("Logical multi-camera", if (report.logicalMultiCamera) "YES" else "NO")
-                                                DiagnosticLine("Physical camera IDs", report.physicalCameraIds.joinToString().ifBlank { "Not exposed" })
-                                                DiagnosticLine("RAW capture", if (report.rawCapability) "SUPPORTED" else "NOT REPORTED")
-                                                DiagnosticLine("Largest JPEG", report.jpegSizes.firstOrNull()?.let { it.width.toString() + " × " + it.height } ?: "Not reported")
-                                                DiagnosticLine("High-resolution JPEG modes", report.highResolutionJpegSizes.joinToString { it.width.toString() + "×" + it.height }.ifBlank { "None exposed" })
-                                                DiagnosticLine("Largest RAW", report.rawSizes.maxByOrNull { it.width.toLong() * it.height }?.let { "${it.width} × ${it.height}" } ?: "Unavailable")
-                                                DiagnosticLine("Max sensor array", report.maximumPixelArray)
-                                                DiagnosticLine("Maximum-mode JPEG", report.maximumModeJpeg.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
-                                                DiagnosticLine("Maximum-mode RAW", report.maximumModeRaw.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
-                                                DiagnosticLine("Maximum-mode YUV", report.maximumModeYuv.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
-                                                DiagnosticLine("Standard YUV", report.normalYuv.maxByOrNull { it.width.toLong()*it.height }?.let { "${it.width}×${it.height}" } ?: "Not exposed")
-                                                report.physicalModes.forEach { DiagnosticLine("Physical lens", it) }
-                                                DiagnosticLine("Focal lengths", report.focalLengths.joinToString())
-                                            }
-                                        }
-                                        InfoPanel("CAPTURE NOTE", "This screen reports Android Camera2 capabilities. A listed sensor pixel array does not guarantee that every resolution is available to third-party apps.")
-                                    }
-                                }
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                                 for ((index, label) in listOf("CAMERA", "GALLERY").withIndex()) {
-                                    Text(label, Modifier.clickable { selectedTab = index }.padding(horizontal = 18.dp, vertical = 15.dp),
-                                        fontFamily = FontFamily.Monospace, fontSize = 12.sp,
-                                        color = if (selectedTab == index) SignalRed else Paper)
+                                    val tint by animateColorAsState(if (selectedTab == index) SignalRed else Muted, label = "Navigation")
+                                    Text(label, Modifier.clickable(enabled = !busy) { selectedTab = index }.padding(horizontal = 22.dp, vertical = 15.dp),
+                                        fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = tint)
                                 }
                             }
-                            Spacer(Modifier.height(8.dp))
+                        }
+                        if (settings) androidx.compose.ui.window.Dialog(onDismissRequest = { settings = false },
+                            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
+                            CameraSettings(previewView, reports, rearOptions, rearReport, macro,
+                                frameCount, { frameCount = it }, settle, { settle = it }, grid, { grid = it },
+                                farFocus, focusValue.floatValue,
+                                onRange = { far, near ->
+                                    farMode = false
+                                    farFocus = far
+                                    focusValue.floatValue = near
+                                    previewView.setFocusDistance(near)
+                                },
+                                onLens = { chosen = it.id; reopen++ },
+                                onRetry = { scan++; reopen++ },
+                                close = { settings = false })
                         }
                     }
                 }
             }
         }
+    }
+
+    override fun onPause() {
+        currentCamera?.lightsOut()
+        super.onPause()
     }
 
     override fun onResume() {
@@ -319,52 +340,38 @@ class MainActivity : ComponentActivity() {
 @androidx.compose.runtime.Composable
 private fun BrandHeader() {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(SignalRed), contentAlignment = Alignment.Center) {
-            androidx.compose.foundation.Image(
-                painter = androidx.compose.ui.res.painterResource(R.drawable.brand_mark),
-                contentDescription = null,
-                modifier = Modifier.size(34.dp)
-            )
-        }
+        BrandIcon()
         Spacer(Modifier.width(10.dp))
         Column(verticalArrangement = Arrangement.spacedBy((-3).dp)) {
             Text("NOTHING", color = Paper, fontFamily = DotFont, fontSize = 14.sp, letterSpacing = 1.2.sp)
             Text("MACRO  /  STACK", color = Muted, fontFamily = DotFont, fontSize = 9.sp, letterSpacing = 1.sp)
         }
         Spacer(Modifier.weight(1f))
-        Text("V 0.2", color = SignalRed, fontFamily = DotFont, fontSize = 10.sp)
+        Text("V 0.3", color = SignalRed, fontFamily = DotFont, fontSize = 10.sp)
     }
 }
 
 @androidx.compose.runtime.Composable
-private fun PresetChip(title: String, sub: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+internal fun PresetChip(title: String, sub: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Button(
         onClick = onClick,
         modifier = modifier.height(58.dp),
         shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = if (selected) SignalRed.copy(alpha = .18f) else Panel, contentColor = Paper),
+        colors = ButtonDefaults.buttonColors(containerColor = if (selected) SignalRed.copy(alpha = .18f) else PanelRaised, contentColor = Paper),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(5.dp)
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Text(title, fontFamily = DotFont, fontSize = 10.sp, color = if (selected) SignalRed else Paper)
-            Text(sub, fontSize = 8.sp, color = Muted)
+            Text(sub, fontSize = 10.sp, color = Muted)
         }
     }
 }
 
 @androidx.compose.runtime.Composable
-private fun InfoPanel(title: String, body: String) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, color = SignalRed, fontFamily = DotFont, fontSize = 11.sp)
-        Text(body, color = Paper, fontSize = 13.sp, lineHeight = 19.sp)
-    }
-}
-
-@androidx.compose.runtime.Composable
-private fun DiagnosticLine(label: String, value: String) {
+internal fun DiagnosticLine(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = Muted, fontSize = 11.sp, modifier = Modifier.weight(1f))
-        Text(value, color = Paper, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Text(value, color = Paper, fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1.3f), textAlign = TextAlign.End)
     }
 }
 
@@ -377,9 +384,9 @@ private fun LensTag(text: String) {
 }
 
 @Composable
-private fun FocusScale(far: Boolean, value: Float, limit: Float, change: (Float) -> Unit) {
+private fun FocusScale(far: Boolean, value: Float, limit: Float, enabled: Boolean, change: (Float) -> Unit) {
     val end = limit.coerceAtLeast(.01f)
-    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 14.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 9.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (far) "FAR FOCUS" else "NEAR FOCUS", color = Paper, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
             Text("%.2f D".format(value), color = Paper, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
@@ -395,7 +402,7 @@ private fun FocusScale(far: Boolean, value: Float, limit: Float, change: (Float)
                 drawLine(SignalRed, Offset(x,center.y-19.dp.toPx()), Offset(x,center.y+19.dp.toPx()), 3.dp.toPx())
             }
             Slider(value = value.coerceIn(0f,end), onValueChange = change, valueRange = 0f..end,
-                enabled = limit > 0f, modifier = Modifier.fillMaxSize().alpha(0f))
+                enabled = enabled && limit > 0f, modifier = Modifier.fillMaxSize().semantics { contentDescription = if (far) "Far focus" else "Near focus" }.alpha(0f))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("∞", color = Muted, fontSize = 14.sp)
@@ -416,3 +423,4 @@ private fun FocusTarget(tint: Color) {
         }
     }
 }
+

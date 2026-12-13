@@ -108,7 +108,7 @@ fun MacroGallery(context: Context, mediaAccessGranted: Boolean) {
                     scope.launch {
                         val project = photos.firstOrNull { it.project != "Exports" }?.project
                         val sourceFrames = photos.filter { it.project == project && !it.name.startsWith("NMS_STACKED_") }.sortedBy { it.name }
-                        val result = StackFusion.fuse(context, sourceFrames.take(20).map { it.uri })
+                        val result = StackFusion.fuse(context, fullBracket(sourceFrames).map { it.uri })
                         busy = false
                         result.onSuccess {
                             message = "STACKED ${it.frameCount} FRAMES · ${it.width} × ${it.height}"

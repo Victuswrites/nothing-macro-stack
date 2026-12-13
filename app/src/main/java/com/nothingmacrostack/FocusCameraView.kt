@@ -42,13 +42,110 @@ import kotlin.math.abs
  * Camera2 preview and sequential JPEG focus bracketing.
  * A new focus step starts only after the previous JPEG is received and saved.
  */
-class FocusCameraView(context: Context, private val requestedCameraId: String) :
+class FocusCameraView(context: Context, private val lens: CameraReport?) :
     TextureView(context), TextureView.SurfaceTextureListener {
+
+    private val requestedCameraId = lens?.parentId ?: lens?.id.orEmpty()
+    private val sensorId = lens?.id.orEmpty()
+    private val manual = lens?.canStack == true
+    private val autoMode = when {
+        manual -> CaptureRequest.CONTROL_AF_MODE_OFF
+        lens?.afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true ->
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        else -> CaptureRequest.CONTROL_AF_MODE_OFF
+    }
+    var cameraStatus by androidx.compose.runtime.mutableStateOf("Starting camera")
+        private set
+    var connected by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    var torchOn by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    internal var sensor by androidx.compose.runtime.mutableStateOf(LiveSensor())
+        private set
+    var progress by androidx.compose.runtime.mutableStateOf<Pair<Int, Int>?>(null)
+        private set
+    private var lastSensorUpdate = 0L
+    private var settleMs = 90L
+    private var lastFocal: Float? = null
+    private var lastAperture: Float? = null
+    private var physicalKeys = emptyList<CaptureRequest.Key<*>>()
+    @Volatile private var released = true
+
+    private fun focus(builder: CaptureRequest.Builder, distance: Float) {
+        builder.set(CaptureRequest.CONTROL_AF_MODE, autoMode)
+        if (manual) builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
+        if (Build.VERSION.SDK_INT >= 28 && lens?.parentId != null) {
+            if (CaptureRequest.CONTROL_AF_MODE in physicalKeys)
+                builder.setPhysicalCameraKey(CaptureRequest.CONTROL_AF_MODE, autoMode, sensorId)
+            if (manual && CaptureRequest.LENS_FOCUS_DISTANCE in physicalKeys)
+                builder.setPhysicalCameraKey(CaptureRequest.LENS_FOCUS_DISTANCE, distance, sensorId)
+        }
+    }
+
+    private fun light(builder: CaptureRequest.Builder) {
+        if (lens?.flash == true) builder.set(CaptureRequest.FLASH_MODE,
+            if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+    }
+
+    fun toggleTorch() {
+        handler?.post {
+            if (lens?.flash == true && !captureInProgress && session != null && !released) {
+                torchOn = !torchOn
+                updatePreview()
+            }
+        }
+    }
+
+    private fun lensResult(result: android.hardware.camera2.TotalCaptureResult): CaptureResult =
+        if (Build.VERSION.SDK_INT >= 28 && lens?.parentId != null)
+            result.physicalCameraResults[sensorId] ?: result else result
+
+    private val monitor = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest,
+            result: android.hardware.camera2.TotalCaptureResult) {
+            if (released || s !== session || captureInProgress) return
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastSensorUpdate < 400L && connected) return
+            lastSensorUpdate = now
+            val r = lensResult(result)
+            lastFocal = r.get(CaptureResult.LENS_FOCAL_LENGTH)
+            lastAperture = r.get(CaptureResult.LENS_APERTURE)
+            val activeId = if (Build.VERSION.SDK_INT >= 29)
+                result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
+            val flash = result.get(CaptureResult.FLASH_STATE)
+            sensor = LiveSensor(
+                r.get(CaptureResult.SENSOR_SENSITIVITY), r.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                lastFocal, lastAperture, r.get(CaptureResult.LENS_FOCUS_DISTANCE),
+                if (lens?.parentId != null) sensorId else activeId ?: sensorId,
+                r.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING,
+                when (flash) {
+                    CaptureResult.FLASH_STATE_FIRED -> "Firing"
+                    CaptureResult.FLASH_STATE_UNAVAILABLE -> "Unavailable"
+                    CaptureResult.FLASH_STATE_CHARGING -> "Charging"
+                    CaptureResult.FLASH_STATE_READY -> "Ready"
+                    else -> "Not reported"
+                })
+            connected = true
+            if (cameraStatus != "Torch rejected" || torchOn) cameraStatus = "Live"
+        }
+
+        override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            if (s !== session || released || captureInProgress) return
+            if (torchOn && request.get(CaptureRequest.FLASH_MODE) == CaptureRequest.FLASH_MODE_TORCH) {
+                torchOn = false
+                cameraStatus = "Torch rejected"
+                updatePreview()
+            } else if (!torchOn) {
+                connected = false
+                cameraStatus = "Preview failed"
+            }
+        }
+    }
 
     private data class PendingFrame(val stackId: String, val number: Int)
     private data class JpegMode(val size: Size, val maximumResolution: Boolean = false)
 
-    private var camera: CameraDevice? = null
+    @Volatile private var camera: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewRequest: CaptureRequest.Builder? = null
     private var imageReader: ImageReader? = null
@@ -56,14 +153,14 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
     private var worker: HandlerThread? = null
     private var handler: Handler? = null
     @Volatile private var focusDistance = 0f
-    @Volatile var configuredResolution: String = "Not configured"
+    var configuredResolution by androidx.compose.runtime.mutableStateOf("Not configured")
         private set
-    private var actualResolution = ""
+    var actualResolution by androidx.compose.runtime.mutableStateOf("")
+        private set
     @Volatile private var captureInProgress = false
     private var activeCapture: ((String) -> Unit)? = null
     private var activeStackId: String? = null
     private var activeTotal = 0
-    private var activeMaxFocus = 0f
     private var activeFocusSteps: List<Float> = emptyList()
     private var lastReportedFocus: Float? = null
     private var jpegOrientation = 0
@@ -141,8 +238,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         handler?.post { if (!captureInProgress) updatePreview() }
     }
 
-    fun captureFocusBracket(maxFocusDistance: Float, frameCount: Int = 5, farFocusDistance: Float = 0f, nearFocusDistance: Float = maxFocusDistance, onStatus: (String) -> Unit) {
-        if (maxFocusDistance <= 0f) {
+    fun captureFocusBracket(maxFocusDistance: Float, frameCount: Int = 5, farFocusDistance: Float = 0f, nearFocusDistance: Float = maxFocusDistance, stabilityMs: Long = 90L, onStatus: (String) -> Unit) {
+        if (manual && maxFocusDistance <= 0f) {
             post { onStatus("Manual focus is unavailable on this camera.") }
             return
         }
@@ -164,30 +261,31 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             }
             captureInProgress = true
             activeCapture = onStatus
+            settleMs = stabilityMs.coerceIn(30L, 300L)
+            progress = 0 to 1
+            cameraStatus = "Metering"
             val optical = try {
-                if (frameCount == 0) {
+                if (manual && frameCount == 0) {
                     val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                    val chars = manager.getCameraCharacteristics(requestedCameraId)
-                    val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.maxOrNull()
-                    val aperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.minOrNull()
+                    val chars = manager.getCameraCharacteristics(sensorId)
+                    val focal = lastFocal ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.maxOrNull()
+                    val aperture = lastAperture ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.minOrNull()
                     val physicalWidth = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
                     val imageWidth = jpegMode?.size?.let { maxOf(it.width, it.height) }
-                    val pitch = if (physicalWidth != null && imageWidth != null) physicalWidth / imageWidth else null
+                    val pitch = if (physicalWidth != null && imageWidth != null) physicalWidth / imageWidth / zoom else null
                     FocusStackPlan.opticalPlan(farFocusDistance, nearFocusDistance, focal, aperture, pitch)
                 } else null
             } catch (e: Exception) {
                 abortCapture(e.message ?: "Could not calculate focus spacing.")
                 return@post
             }
-            activeTotal = optical?.frameCount ?: frameCount
-            activeMaxFocus = maxFocusDistance
-            activeFocusSteps = try { FocusStackPlan.generateRange(maxFocusDistance, activeTotal, farFocusDistance, nearFocusDistance) } catch (e: IllegalArgumentException) {
-                captureInProgress = false
-                activeCapture = null
-                post { onStatus(e.message ?: "Invalid focus sequence.") }
+            activeTotal = if (manual) optical?.frameCount ?: frameCount else 1
+            progress = 0 to activeTotal
+            activeFocusSteps = try { if (!manual) listOf(0f) else FocusStackPlan.generateRange(maxFocusDistance, activeTotal, farFocusDistance, nearFocusDistance) } catch (e: IllegalArgumentException) {
+                abortCapture(e.message ?: "Invalid focus sequence.")
                 return@post
             }
-            activeFocusTolerance = ((nearFocusDistance - farFocusDistance) / (activeTotal - 1) * 0.42f).coerceIn(0.005f, 0.12f)
+            activeFocusTolerance = if (!manual) .01f else ((nearFocusDistance - farFocusDistance) / (activeTotal - 1) * 0.42f).coerceIn(0.005f, 0.12f)
             lastReportedFocus = null
             actualResolution = ""
             activeStackId = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
@@ -215,7 +313,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         try {
             if (aeLockAvailable) builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
             if (awbLockAvailable) builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, activeFocusSteps.first())
+            focus(builder, activeFocusSteps.first())
+            light(builder)
             val cb = object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest,
                     result: android.hardware.camera2.TotalCaptureResult) {
@@ -267,6 +366,8 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             activeFocusSteps = emptyList()
             setCaptureLocks(false)
             updatePreview()
+            progress = null
+            cameraStatus = "Live"
             val completed = activeTotal
             val resolution = actualResolution
             callback?.let { post { it("Complete: $completed JPEG frames · $resolution · Pictures/NothingMacroStack.") } }
@@ -278,10 +379,15 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             ?: return abortCapture("Focus sequence is incomplete. Earlier frames are preserved.")
         try {
             val builder = previewRequest ?: return abortCapture("Preview request is unavailable.")
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
+            cameraStatus = "Focusing"
+            if (!manual) {
+                captureStill(activeSession, device, reader, stackId, index, 0f, 0f)
+                return
+            }
+            focus(builder, requestedDistance)
             var triggered = false
             val token = Any()
-            var settled = 0
+            val gate = FocusGate(requestedDistance, activeFocusTolerance, lastReportedFocus, settleMs)
             activeSession.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
@@ -289,19 +395,16 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     result: android.hardware.camera2.TotalCaptureResult
                 ) {
                     if (triggered || !captureInProgress || activeStackId != stackId) return
-                    val reported = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: return
-                    val state = result.get(CaptureResult.LENS_STATE)
-                    val previous = lastReportedFocus
-                    val advanced = previous == null || reported > previous + 0.0001f
-                    if (abs(reported - requestedDistance) <= activeFocusTolerance &&
-                        state != CaptureResult.LENS_STATE_MOVING && advanced) {
-                        settled++
-                        if (settled < 2) return
+                    val sample = lensResult(result)
+                    val reported = sample.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                    val moving = sample.get(CaptureResult.LENS_STATE) == CaptureResult.LENS_STATE_MOVING
+                    val timestamp = sample.get(CaptureResult.SENSOR_TIMESTAMP) ?: SystemClock.elapsedRealtimeNanos()
+                    if (gate.settled(reported, moving, timestamp) && reported != null) {
                         triggered = true
                         lastReportedFocus = reported
                         handler?.removeCallbacksAndMessages(token)
                         captureStill(activeSession, device, reader, stackId, index, requestedDistance, reported)
-                    } else settled = 0
+                    }
                 }
             }, handler)
             handler?.postAtTime({
@@ -328,13 +431,12 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         try {
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
-                applyZoom(this, jpegMode?.maximumResolution == true)
+                if (lens?.parentId == null) applyZoom(this, jpegMode?.maximumResolution == true)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                set(CaptureRequest.LENS_FOCUS_DISTANCE, requestedDistance)
+                focus(this, requestedDistance)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                light(this)
                 if (aeLockAvailable) set(CaptureRequest.CONTROL_AE_LOCK, true)
                 if (awbLockAvailable) set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
@@ -343,6 +445,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     set(CaptureRequest.SENSOR_PIXEL_MODE, CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
                 }
             }.build()
+            cameraStatus = "Capturing"
             pendingFrames.addLast(PendingFrame(stackId, index + 1))
             val callback = activeCapture
             callback?.let {
@@ -389,6 +492,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                 error("Camera changed JPEG dimensions during the bracket.")
             actualResolution = measured
             saveJpeg(bytes, frame.stackId, frame.number, square, bounds.outWidth == bounds.outHeight)
+            progress = frame.number to activeTotal
             val callback = activeCapture
             callback?.let { post { it("Saved frame " + frame.number + "/" + activeTotal + " · " + measured) } }
             handler?.post {
@@ -419,10 +523,19 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
             worker = HandlerThread("MacroCameraPreview").also { it.start() }
             handler = Handler(worker!!.looper)
         }
+        released = false
+        val openingHandler = handler
+        cameraStatus = "Opening camera $sensorId"
         manager.openCamera(requestedCameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
+                if (released || openingHandler !== handler) {
+                    device.close()
+                    return
+                }
                 camera = device
-                createPreviewSession()
+                try { createPreviewSession() } catch (e: Exception) {
+                    abortCapture(e.message ?: "Could not start preview")
+                }
             }
             override fun onDisconnected(device: CameraDevice) {
                 device.close()
@@ -441,10 +554,13 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         val device = camera ?: return
         val texture = surfaceTexture ?: return
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val characteristics = manager.getCameraCharacteristics(requestedCameraId)
+        val characteristics = manager.getCameraCharacteristics(sensorId)
+        val host = manager.getCameraCharacteristics(requestedCameraId)
+        if (Build.VERSION.SDK_INT >= 28 && lens?.parentId != null)
+            physicalKeys = host.availablePhysicalCameraRequestKeys.orEmpty()
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        aeLockAvailable = characteristics.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
-        awbLockAvailable = characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+        aeLockAvailable = host.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+        awbLockAvailable = host.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
         val normalSizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
         val highResolutionSizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             map?.getHighResolutionOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
@@ -479,11 +595,12 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         normalArea = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         maximumArea = if (Build.VERSION.SDK_INT >= 31)
             characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION) else null
-        val ratios = if (Build.VERSION.SDK_INT >= 30)
+        val ratios = if (Build.VERSION.SDK_INT >= 30 && lens?.parentId == null)
             characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
         ratioZoom = ratios != null && ratios.upper > 1f
         zoomLimit = (if (ratioZoom) ratios!!.upper else
             characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+        if (lens?.parentId != null) zoomLimit = 1f
         val target = candidates.first().size
         val aspect = target.width.toDouble() / target.height
         val previewSize = map?.getOutputSizes(SurfaceTexture::class.java)?.filter {
@@ -499,7 +616,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
         builder.addTarget(preview)
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+        focus(builder, focusDistance)
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         previewRequest = builder
         configureSessionForSize(device, preview, candidates, 0)
@@ -516,7 +633,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         candidates: List<JpegMode>,
         index: Int
     ) {
-        if (camera !== device) return
+        if (camera !== device || released) return
         val mode = candidates.getOrNull(index) ?: run {
             preview.release()
             previewSurface = null
@@ -534,7 +651,7 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         try {
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
-                    if (camera !== device) {
+                    if (camera !== device || released) {
                         configured.close()
                         reader.close()
                         return
@@ -563,12 +680,16 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
                     }
                 }
             }
-            if (Build.VERSION.SDK_INT >= 31 && mode.maximumResolution) {
-                val previewOutput = OutputConfiguration(preview).apply {
-                    addSensorPixelModeUsed(CaptureRequest.SENSOR_PIXEL_MODE_DEFAULT)
+            if (Build.VERSION.SDK_INT >= 28 && (mode.maximumResolution || lens?.parentId != null)) {
+                val previewOutput = OutputConfiguration(preview)
+                val jpegOutput = OutputConfiguration(reader.surface)
+                if (lens?.parentId != null) {
+                    previewOutput.setPhysicalCameraId(sensorId)
+                    jpegOutput.setPhysicalCameraId(sensorId)
                 }
-                val jpegOutput = OutputConfiguration(reader.surface).apply {
-                    addSensorPixelModeUsed(CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                if (Build.VERSION.SDK_INT >= 31 && mode.maximumResolution) {
+                    previewOutput.addSensorPixelModeUsed(CaptureRequest.SENSOR_PIXEL_MODE_DEFAULT)
+                    jpegOutput.addSensorPixelModeUsed(CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
                 }
                 val workerHandler = handler ?: error("Camera worker unavailable.")
                 device.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
@@ -658,25 +779,39 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
 
     private fun setCaptureLocks(locked: Boolean) {
         val builder = previewRequest ?: return
-        val active = session ?: return
         try {
             if (aeLockAvailable) builder.set(CaptureRequest.CONTROL_AE_LOCK, locked)
             if (awbLockAvailable) builder.set(CaptureRequest.CONTROL_AWB_LOCK, locked)
-            active.setRepeatingRequest(builder.build(), null, handler)
         } catch (_: Exception) { }
     }
 
     private fun updatePreview() {
+        if (released) return
         val active = session ?: return
         val builder = previewRequest ?: return
         try {
-            applyZoom(builder, false)
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
-            active.setRepeatingRequest(builder.build(), null, handler)
-        } catch (_: Exception) { }
+            if (lens?.parentId == null) applyZoom(builder, false)
+            light(builder)
+            focus(builder, focusDistance)
+            active.setRepeatingRequest(builder.build(), monitor, handler)
+        } catch (e: Exception) {
+            if (torchOn) {
+                torchOn = false
+                cameraStatus = "Torch rejected"
+                updatePreview()
+            } else {
+                connected = false
+                cameraStatus = e.message ?: "Preview unavailable"
+            }
+        }
     }
 
     private fun abortCapture(message: String) {
+        progress = null
+        if (activeCapture == null || camera == null) {
+            connected = false
+            cameraStatus = message
+        }
         captureInProgress = false
         activeStackId = null
         setCaptureLocks(false)
@@ -688,7 +823,19 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         callback?.let { post { it(message) } }
     }
 
+    fun lightsOut() {
+        torchOn = false
+        handler?.post {
+            if (captureInProgress) abortCapture("Capture paused. Saved frames are preserved.")
+            else updatePreview()
+        }
+    }
+
     private fun closeCamera() {
+        released = true
+        torchOn = false
+        connected = false
+        progress = null
         abortCapture("Camera preview closed.")
         try { session?.stopRepeating() } catch (_: Exception) { }
         session?.close()
@@ -708,7 +855,12 @@ class FocusCameraView(context: Context, private val requestedCameraId: String) :
         handler = null
     }
 
-    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) { openRearCamera() }
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
+        try { openRearCamera() } catch (e: Exception) {
+            cameraStatus = e.message ?: "Camera unavailable"
+            connected = false
+        }
+    }
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, w: Int, h: Int) = fitPreview()
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { closeCamera(); return true }
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit

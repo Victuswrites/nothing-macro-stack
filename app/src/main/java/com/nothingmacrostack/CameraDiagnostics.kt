@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import android.util.Size
 
@@ -32,15 +33,44 @@ data class CameraReport(
     val maximumModeRaw: List<Size> = emptyList(),
     val normalYuv: List<Size> = emptyList(),
     val maximumPixelArray: String = "Not exposed",
-    val physicalModes: List<String> = emptyList()
-)
+    val physicalModes: List<String> = emptyList(),
+    val parentId: String? = null,
+    val flash: Boolean = false,
+    val apertures: List<Float> = emptyList(),
+    val manualFocus: Boolean = false,
+    val macroAf: Boolean = false,
+    val locks: String = "",
+    val orientation: Int? = null,
+    val maxZoom: Float? = null,
+    val stabilization: Boolean = false,
+    val colorFilter: String = ""
+) {
+    val route get() = parentId?.let { "$it → $id" } ?: id
+    val canStack get() = manualFocus && (minimumFocusDistance ?: 0f) > 0f
+    val megapixels get() = jpegSizes.firstOrNull()?.let { it.width.toLong() * it.height / 1e6 } ?: 0.0
+    fun macroRank(primary: CameraReport?): Int = MacroPolicy.rank(
+        primary != null && primary.id != id, macroAf, canStack, minimumFocusDistance,
+        primary?.minimumFocusDistance, focusCalibration, primary?.focusCalibration)
+}
 
 object CameraDiagnostics {
     fun inspect(context: Context): List<CameraReport> {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        return manager.cameraIdList.mapNotNull { id ->
+        val publicIds = manager.cameraIdList.toList()
+        val routes = linkedMapOf<String, String?>()
+        publicIds.forEach { routes[it] = null }
+        // Some lenses are only addressable through physical output configurations.
+        if (Build.VERSION.SDK_INT >= 29) publicIds.forEach { parent ->
+            runCatching { manager.getCameraCharacteristics(parent).physicalCameraIds }.getOrNull()?.forEach {
+                if (it !in routes) routes[it] = parent
+            }
+        }
+        return routes.mapNotNull { (id, parent) ->
             runCatching {
                 val c = manager.getCameraCharacteristics(id)
+                val host = parent?.let { manager.getCameraCharacteristics(it) } ?: c
+                val modes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+                val keys = host.availableCaptureRequestKeys
                 val facing = when (c.get(CameraCharacteristics.LENS_FACING)) {
                     CameraCharacteristics.LENS_FACING_BACK -> "Back"
                     CameraCharacteristics.LENS_FACING_FRONT -> "Front"
@@ -123,7 +153,26 @@ object CameraDiagnostics {
                     maximumPixelArray = if (Build.VERSION.SDK_INT >= 31)
                         c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION)
                             ?.let { "${it.width} × ${it.height}" } ?: "Not exposed" else "Not exposed",
-                    physicalModes = physicalModes
+                    physicalModes = physicalModes,
+                    parentId = parent,
+                    flash = host.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                        CaptureRequest.FLASH_MODE in keys,
+                    apertures = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.toList().orEmpty(),
+                    manualFocus = CaptureRequest.LENS_FOCUS_DISTANCE in keys &&
+                        CameraCharacteristics.CONTROL_AF_MODE_OFF in modes,
+                    macroAf = CameraCharacteristics.CONTROL_AF_MODE_MACRO in modes,
+                    locks = listOfNotNull(
+                        "AE".takeIf { host.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true },
+                        "AWB".takeIf { host.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true }
+                    ).joinToString(" + ").ifEmpty { "None" },
+                    orientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION),
+                    maxZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM),
+                    stabilization = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                        ?.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON) == true,
+                    colorFilter = when (c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)) {
+                        0 -> "RGGB"; 1 -> "GRBG"; 2 -> "GBRG"; 3 -> "BGGR"
+                        4 -> "RGB"; 5 -> "Monochrome"; 6 -> "NIR"; else -> "Not reported"
+                    }
                 )
             }.getOrNull()
         }
