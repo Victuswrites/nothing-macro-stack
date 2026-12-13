@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -123,7 +124,6 @@ private fun SensorDetails(report: CameraReport, isCurrent: Boolean) {
             DiagnosticLine("Digital zoom limit", report.maxZoom?.let { "$it×" } ?: "—")
             DiagnosticLine("Macro autofocus", if (report.macroAf) "Advertised" else "Not reported")
             DiagnosticLine("Manual bracket", if (report.canStack) "Supported" else "Unavailable")
-            Text("CAMERA ${report.id}  /  ${report.facing.uppercase()}", color = Paper, fontFamily = DotFont, fontSize = 13.sp)
             DiagnosticLine("Hardware level", report.hardwareLevel)
             DiagnosticLine("Sensor pixel array", report.pixelArray)
             DiagnosticLine("Sensor physical size", report.physicalSize)
@@ -131,7 +131,17 @@ private fun SensorDetails(report: CameraReport, isCurrent: Boolean) {
             DiagnosticLine("Minimum focus", report.minimumFocusDistance?.let { "$it diopters" } ?: "Not reported")
             DiagnosticLine("Focus calibration", report.focusCalibration)
             DiagnosticLine("Manual sensor", if (report.manualSensor) "SUPPORTED" else "NOT REPORTED")
-            DiagnosticLine("AF modes", report.afModes.joinToString())
+            DiagnosticLine("Autofocus modes", report.afModes.joinToString {
+                when (it) {
+                    0 -> "Off"
+                    1 -> "Auto"
+                    2 -> "Macro"
+                    3 -> "Video"
+                    4 -> "Continuous"
+                    5 -> "Extended depth"
+                    else -> it.toString()
+                }
+            }.ifEmpty { "Not reported" })
             DiagnosticLine("Exposure time range", report.exposureTimeRange)
             DiagnosticLine("ISO range", report.sensitivityRange)
             DiagnosticLine("Logical multi-camera", if (report.logicalMultiCamera) "YES" else "NO")
@@ -146,7 +156,7 @@ private fun SensorDetails(report: CameraReport, isCurrent: Boolean) {
             DiagnosticLine("Maximum-mode YUV", report.maximumModeYuv.joinToString { "${it.width}×${it.height}" }.ifBlank { "Not exposed" })
             DiagnosticLine("Standard YUV", report.normalYuv.maxByOrNull { it.width.toLong()*it.height }?.let { "${it.width}×${it.height}" } ?: "Not exposed")
             report.physicalModes.forEach { DiagnosticLine("Physical lens", it) }
-            DiagnosticLine("Focal lengths", report.focalLengths.joinToString())
+            DiagnosticLine("Focal lengths", report.focalLengths.joinToString { "$it mm" })
             }
         }
     }
@@ -157,11 +167,12 @@ internal fun CameraSettings(camera: FocusCameraView, reports: List<CameraReport>
     lens: CameraReport?, macro: CameraReport?, frames: Int, setFrames: (Int) -> Unit,
     settle: Int, setSettle: (Int) -> Unit, grid: Boolean, setGrid: (Boolean) -> Unit,
     far: Float, near: Float, onRange: (Float, Float) -> Unit, onLens: (CameraReport) -> Unit,
+    pinnedMacro: String?, setMacro: (String?) -> Unit,
     onRetry: () -> Unit, close: () -> Unit) {
     val max = lens?.minimumFocusDistance ?: 0f
     Column(Modifier.fillMaxSize().background(Ink).systemBarsPadding().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth().height(62.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = close) { Icon(Icons.Outlined.ArrowBack, "Back to camera", tint = Paper) }
+            IconButton(onClick = close) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to camera", tint = Paper) }
             Text("SETTINGS", Modifier.weight(1f), color = Paper, fontFamily = DotFont, fontSize = 21.sp)
             IconButton(onClick = onRetry) { Icon(Icons.Outlined.Refresh, "Rescan and reconnect camera", tint = Paper) }
         }
@@ -186,6 +197,8 @@ internal fun CameraSettings(camera: FocusCameraView, reports: List<CameraReport>
                         Text(if (using) "Return to main camera" else "Try macro · Camera ${macro.id}")
                     }
                     Note(when {
+                        macro.id == pinnedMacro -> if (macro.canStack) "Your macro shortcut. Manual bracketing is available."
+                            else "Your macro shortcut. This lens is limited to single photos."
                         !macro.canStack -> "Macro AF is reported. This lens is limited to single photos."
                         macro.macroRank(options.first()) >= 3 -> "This camera reports closer focus than the main lens. Compare a test shot before stacking."
                         else -> "Android reports macro autofocus and manual focus. This may be a shared physical lens."
@@ -202,6 +215,12 @@ internal fun CameraSettings(camera: FocusCameraView, reports: List<CameraReport>
                                 else "Single photo only")
                         }
                         if (selected) Icon(Icons.Outlined.Check, "Selected", tint = SignalRed)
+                    }
+                }
+                if (lens != null && lens.id != options.firstOrNull()?.id) {
+                    val pinned = lens.id == pinnedMacro
+                    TextButton(enabled = pinned || camera.connected, onClick = { setMacro(if (pinned) null else lens.id) }) {
+                        Text(if (pinned) "Reset macro shortcut" else "Use camera ${lens.id} for Macro")
                     }
                 }
                 if (options.any { it.parentId != null }) Note("An arrow indicates a physical stream. Android may reject some stream combinations.")

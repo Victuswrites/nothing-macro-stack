@@ -156,7 +156,9 @@ class MainActivity : ComponentActivity() {
                         var reopen by remember { mutableIntStateOf(0) }
                         val rearReport = rearOptions.firstOrNull { it.id == chosen } ?: rearOptions.firstOrNull()
                         val primary = rearOptions.firstOrNull()
-                        val macro = rearOptions.filter { it.macroRank(primary) > 0 }
+                        var preferredMacro by remember { mutableStateOf(prefs.getString("macro", null)) }
+                        val macro = rearOptions.drop(1).firstOrNull { it.id == preferredMacro }
+                            ?: rearOptions.filter { it.macroRank(primary) > 0 }
                             .maxByOrNull { it.macroRank(primary) }
                         val maxFocus = if (rearReport?.canStack == true) rearReport.minimumFocusDistance ?: 0f else 0f
                         val focusValue = remember(rearReport?.id) { mutableFloatStateOf(maxFocus) }
@@ -189,10 +191,21 @@ class MainActivity : ComponentActivity() {
                                 BrandIcon()
                                 Spacer(Modifier.width(10.dp))
                                 Text(if (viewFinder) "MACRO STACK" else "GALLERY", Modifier.weight(1f),
-                                    color = Paper, fontFamily = DotFont, fontSize = 19.sp, letterSpacing = .7.sp)
+                                    color = Paper, fontFamily = DotFont, fontSize = 18.sp, letterSpacing = .5.sp, maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                 if (viewFinder) {
+                                    if (progress != null) {
+                                        androidx.compose.material3.TextButton(enabled = !previewView.stopping, onClick = previewView::stopBracket) {
+                                            Text(if (previewView.stopping) "Saving…" else "Stop")
+                                        }
+                                    } else if (macro != null && primary != null) {
+                                        val using = rearReport?.id == macro.id
+                                        androidx.compose.material3.TextButton(onClick = { chosen = if (using) primary.id else macro.id }) {
+                                            Text(if (using) "Main" else "Macro", color = if (using) SignalRed else Paper)
+                                        }
+                                    }
                                     TorchButton(previewView, available && !busy && rearReport?.flash == true)
-                                    IconButton(enabled = !busy, onClick = { settings = true }) {
+                                    if (!busy) IconButton(onClick = { settings = true }) {
                                         Icon(Icons.Outlined.Settings, "Camera settings", tint = Paper)
                                     }
                                 } else IconButton(enabled = !busy, onClick = { selectedTab = 0 }) {
@@ -259,7 +272,7 @@ class MainActivity : ComponentActivity() {
                                         onDispose { remoteCapture = null }
                                     }
                                     val status = bracketStatus.value
-                                    val thumb by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, mediaAccessGranted, status.startsWith("COMPLETE")) {
+                                    val thumb by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, mediaAccessGranted, status.startsWith("COMPLETE") || status.startsWith("STOPPED")) {
                                         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                             runCatching { latestMacroThumbnail(this@MainActivity) }.getOrNull()
                                         }
@@ -280,7 +293,7 @@ class MainActivity : ComponentActivity() {
                                             FocusTarget(if (maxFocus <= 0f) Muted else if (farMode) SignalRed else Paper)
                                         }
                                     }
-                                    Text(if (!available) previewView.cameraStatus else if (status == "READY")
+                                    Text(if (!available || previewView.cameraStatus == "Torch rejected") previewView.cameraStatus else if (status == "READY")
                                         (if (maxFocus > 0f) "%.2f – %.2f D".format(farFocus, focusValue.floatValue) else "SINGLE") +
                                             "   ·   " + previewView.configuredResolution
                                         else status, Modifier.fillMaxWidth().height(36.dp).verticalScroll(rememberScrollState()),
@@ -313,6 +326,8 @@ class MainActivity : ComponentActivity() {
                                     previewView.setFocusDistance(near)
                                 },
                                 onLens = { chosen = it.id; reopen++ },
+                                pinnedMacro = preferredMacro,
+                                setMacro = { preferredMacro = it; prefs.edit().putString("macro", it).apply() },
                                 onRetry = { scan++; reopen++ },
                                 close = { settings = false })
                         }
@@ -424,4 +439,3 @@ private fun FocusTarget(tint: Color) {
         }
     }
 }
-

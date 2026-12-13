@@ -64,6 +64,9 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         private set
     var progress by androidx.compose.runtime.mutableStateOf<Pair<Int, Int>?>(null)
         private set
+    var stopping by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    private val refreshFocus = Runnable { if (!captureInProgress && !released) updatePreview() }
     private var lastSensorUpdate = 0L
     private var settleMs = 90L
     private var lastFocal: Float? = null
@@ -97,8 +100,9 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
     }
 
     private fun lensResult(result: android.hardware.camera2.TotalCaptureResult): CaptureResult =
-        if (Build.VERSION.SDK_INT >= 28 && lens?.parentId != null)
-            result.physicalCameraResults[sensorId] ?: result else result
+        if (lens?.parentId == null) result
+        else if (Build.VERSION.SDK_INT >= 31) result.physicalCameraTotalResults[sensorId] ?: result
+        else if (Build.VERSION.SDK_INT >= 28) result.physicalCameraResults[sensorId] ?: result else result
 
     private val monitor = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest,
@@ -235,7 +239,8 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
 
     fun setFocusDistance(value: Float) {
         focusDistance = value.coerceAtLeast(0f)
-        handler?.post { if (!captureInProgress) updatePreview() }
+        // Drop stale drag events instead of queuing one request per slider pixel.
+        handler?.let { it.removeCallbacks(refreshFocus); it.post(refreshFocus) }
     }
 
     fun captureFocusBracket(maxFocusDistance: Float, frameCount: Int = 5, farFocusDistance: Float = 0f, nearFocusDistance: Float = maxFocusDistance, stabilityMs: Long = 90L, onStatus: (String) -> Unit) {
@@ -259,6 +264,7 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
                 post { onStatus("A focus bracket is already running.") }
                 return@post
             }
+            stopping = false
             captureInProgress = true
             activeCapture = onStatus
             settleMs = stabilityMs.coerceIn(30L, 300L)
@@ -359,15 +365,20 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
 
     private fun captureNextFrame(activeSession: CameraCaptureSession, device: CameraDevice, reader: ImageReader, index: Int) {
         if (!captureInProgress) return
+        if (stopping && index < activeTotal) {
+            abortCapture("Stopped · $index frames saved")
+            return
+        }
         if (index >= activeTotal) {
+            stopping = false
             captureInProgress = false
             val callback = activeCapture
             activeCapture = null
             activeFocusSteps = emptyList()
             setCaptureLocks(false)
+            cameraStatus = "Live"
             updatePreview()
             progress = null
-            cameraStatus = "Live"
             val completed = activeTotal
             val resolution = actualResolution
             callback?.let { post { it("Complete: $completed JPEG frames · $resolution · Pictures/NothingMacroStack.") } }
@@ -427,6 +438,7 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         requestedDistance: Float,
         reportedDistance: Float
     ) {
+        if (stopping) return
         if (!captureInProgress || pendingFrames.any { it.number == index + 1 }) return
         try {
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -490,8 +502,9 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
                 bounds.outWidth, bounds.outHeight, square.side, square.side, square.side.toLong() * square.side / 1e6)
             if (actualResolution.isNotEmpty() && measured != actualResolution)
                 error("Camera changed JPEG dimensions during the bracket.")
-            actualResolution = measured
             saveJpeg(bytes, frame.stackId, frame.number, square, bounds.outWidth == bounds.outHeight)
+            actualResolution = measured
+            if (released || !captureInProgress || activeStackId != frame.stackId) return
             progress = frame.number to activeTotal
             val callback = activeCapture
             callback?.let { post { it("Saved frame " + frame.number + "/" + activeTotal + " · " + measured) } }
@@ -503,6 +516,8 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
                     captureNextFrame(active, device, currentReader, frame.number)
                 }
             }
+        } catch (e: OutOfMemoryError) {
+            abortCapture("Not enough memory for the camera JPEG. Earlier frames are preserved.")
         } catch (e: Exception) {
             abortCapture("Could not save captured frame: " + (e.message ?: "storage error"))
         } finally {
@@ -806,7 +821,19 @@ class FocusCameraView(context: Context, private val lens: CameraReport?) :
         }
     }
 
+    fun stopBracket() {
+        if (!captureInProgress) return
+        stopping = true
+        handler?.post {
+            // Drain an in-flight JPEG before accepting another shutter event.
+            if (captureInProgress && stopping && pendingFrames.isEmpty()) {
+                abortCapture("Stopped · ${progress?.first ?: 0} frames saved")
+            }
+        }
+    }
+
     private fun abortCapture(message: String) {
+        stopping = false
         progress = null
         if (activeCapture == null || camera == null) {
             connected = false
