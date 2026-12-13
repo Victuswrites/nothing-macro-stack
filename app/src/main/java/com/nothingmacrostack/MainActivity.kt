@@ -178,7 +178,8 @@ class MainActivity : ComponentActivity() {
                         var settings by remember { mutableStateOf(false) }
                         var farMode by remember(rearReport?.id) { mutableStateOf(false) }
                         val progress = previewView.progress
-                        val busy = progress != null
+                        var processing by remember { mutableStateOf(false) }
+                        val busy = progress != null || processing
                         val available = previewView.connected
                         val ready = available && !busy && rearReport != null && (maxFocus == 0f || focusValue.floatValue > farFocus)
                         val viewFinder = selectedTab == 0
@@ -194,7 +195,7 @@ class MainActivity : ComponentActivity() {
                                     IconButton(enabled = !busy, onClick = { settings = true }) {
                                         Icon(Icons.Outlined.Settings, "Camera settings", tint = Paper)
                                     }
-                                } else IconButton(onClick = { selectedTab = 0 }) {
+                                } else IconButton(enabled = !busy, onClick = { selectedTab = 0 }) {
                                     Icon(Icons.Outlined.Close, "Close gallery", tint = Paper)
                                 }
                             }
@@ -288,7 +289,7 @@ class MainActivity : ComponentActivity() {
                                 }
                                 1 -> {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                                        MacroGallery(this@MainActivity, mediaAccessGranted)
+                                        MacroGallery(this@MainActivity, mediaAccessGranted) { processing = it }
                                     }
                                 }
                             }

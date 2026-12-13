@@ -1,5 +1,7 @@
 package com.nothingmacrostack
 
+import com.nothingmacrostack.FocusMetrics.boxBlur
+import com.nothingmacrostack.FocusMetrics.focusEnergy
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -29,16 +31,16 @@ data class FusionResult(val uri: Uri, val width: Int, val height: Int, val frame
  * derived from the available heap rather than a fixed 2048-pixel limit.
  */
 object StackFusion {
-    private const val MIN_PROXY_SIDE = 640
+    private const val MIN_PROXY_SIDE = 384
     private const val MAX_PROXY_SIDE = 1536
     private const val MAX_FRAMES = 64
     private const val RESERVE_BYTES = 40L * 1024 * 1024
     private val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-    suspend fun fuse(context: Context, sources: List<Uri>): Result<FusionResult> =
+    suspend fun fuse(context: Context, sources: List<Uri>, progress: (String, Float) -> Unit = { _, _ -> }): Result<FusionResult> =
         withContext(Dispatchers.Default) {
             try {
-                Result.success(fuseInternal(context, sources) { ensureActive() })
+                Result.success(fuseInternal(context, sources, progress) { ensureActive() })
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -48,7 +50,7 @@ object StackFusion {
             }
         }
 
-    private fun fuseInternal(context: Context, sources: List<Uri>, checkActive: () -> Unit): FusionResult {
+    private fun fuseInternal(context: Context, sources: List<Uri>, progress: (String, Float) -> Unit, checkActive: () -> Unit): FusionResult {
         require(sources.size in 2..MAX_FRAMES) { "Choose 2 to $MAX_FRAMES frames." }
         // The midpoint minimizes the worst breathing displacement across a bracket.
         val referenceUri = sources[sources.size / 2]
@@ -66,12 +68,13 @@ object StackFusion {
         val referenceGray = try { gray(reference, w, h) } finally { reference.recycle() }
         val referenceRegistration = boxBlur(referenceGray, w, h, max(3, proxySide / 240))
         val frames = ArrayList<Frame>()
-        for (uri in sources) {
+        for ((index, uri) in sources.withIndex()) {
             checkActive()
-            val bitmap = decode(context, uri, proxySide) ?: continue
+            progress("Aligning ${index + 1} of ${sources.size}", .35f * index / sources.size)
+            val bitmap = if (uri == referenceUri) null else (decode(context, uri, proxySide) ?: continue)
             try {
-                if (abs(bitmap.width.toDouble() / bitmap.height - w.toDouble() / h) > 0.02) continue
-                val g = if (uri == referenceUri) referenceGray else gray(bitmap, w, h)
+                if (bitmap != null && abs(bitmap.width.toDouble() / bitmap.height - w.toDouble() / h) > 0.02) continue
+                val g = if (bitmap == null) referenceGray else gray(bitmap, w, h)
                 val t = if (uri == referenceUri) Transform() else
                     register(referenceRegistration, boxBlur(g, w, h, max(3, proxySide / 240)), w, h)
                 // An unregistered exposure is worse than a shorter, coherent stack.
@@ -85,7 +88,7 @@ object StackFusion {
                 val corrected = if (field == null) registered else warpLocal(registered, w, h, field)
                 frames.add(Frame(uri, t, corrected, field))
             } finally {
-                bitmap.recycle()
+                bitmap?.recycle()
             }
         }
         require(frames.size >= 2) { "Not enough frames aligned reliably. Hold the camera steadier and retry." }
@@ -157,6 +160,7 @@ object StackFusion {
                 var used = 0
                 for (f in frames) {
                     checkActive()
+                    progress("Blending ${used + 1} of ${frames.size}", .35f + .6f * used / frames.size)
                     val source = decode(context, f.uri, maxSide)
                         ?: error("A previously readable frame could not be decoded.")
                     try {
@@ -191,6 +195,8 @@ object StackFusion {
                         used++
                     } finally { source.recycle() }
                 }
+                progress("Rendering square photo", .96f)
+                frames.clear()
                 val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
                 try {
                     for (start in 0 until outputHeight step stripRows) {
@@ -216,6 +222,7 @@ object StackFusion {
                         }
                     }
                     checkActive()
+                    progress("Saving", .99f)
                     return export(context, output, used)
                 } finally { output.recycle() }
             }
@@ -467,31 +474,6 @@ object StackFusion {
         }
     }
 
-    private fun boxBlur(input: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
-        val tmp = FloatArray(input.size)
-        val out = FloatArray(input.size)
-        val length = 2 * radius + 1
-        for (y in 0 until h) {
-            val base = y * w
-            var sum = 0.0
-            for (k in -radius..radius) sum += input[base + k.coerceIn(0, w - 1)]
-            for (x in 0 until w) {
-                tmp[base + x] = (sum / length).toFloat()
-                sum += input[base + (x + radius + 1).coerceAtMost(w - 1)] -
-                    input[base + (x - radius).coerceAtLeast(0)]
-            }
-        }
-        for (x in 0 until w) {
-            var sum = 0.0
-            for (k in -radius..radius) sum += tmp[k.coerceIn(0, h - 1) * w + x]
-            for (y in 0 until h) {
-                out[y * w + x] = (sum / length).toFloat()
-                sum += tmp[(y + radius + 1).coerceAtMost(h - 1) * w + x] -
-                    tmp[(y - radius).coerceAtLeast(0) * w + x]
-            }
-        }
-        return out
-    }
 
     private fun sample(a: FloatArray, w: Int, h: Int, x: Double, y: Double): Double {
         val xx = x.coerceIn(0.0, w - 1.001)
@@ -544,9 +526,10 @@ object StackFusion {
             val value = score(t, coarse)
             if (value > best.correlation) best = t.copy(correlation = value)
         }
-        for (level in 0..4) {
+        // Refine to a fraction of a proxy pixel even on large proxies.
+        for (level in 0..7) {
             val factor = 0.5.pow(level + 1)
-            val stride = max(2, coarse / (level + 1))
+            val stride = max(2, coarse / (level + 1).coerceAtMost(5))
             best = best.copy(correlation = score(best, stride))
             // Coordinate descent with a few sweeps avoids a large 4-D grid.
             repeat(3) {
@@ -583,27 +566,6 @@ object StackFusion {
         return out
     }
 
-    private fun focusEnergy(gray: FloatArray, w: Int, h: Int): FloatArray {
-        // Combine band-pass contrast with first-derivative energy.
-        // A local denoising prefilter avoids rewarding isolated JPEG noise,
-        // while the fine term preserves genuine small texture.
-        val smooth = boxBlur(gray, w, h, 1)
-        val broad = boxBlur(smooth, w, h, 2)
-        val energy = FloatArray(gray.size)
-        for (y in 2 until h - 2) for (x in 2 until w - 2) {
-            val i = y * w + x
-            val dx = smooth[i + 1] - smooth[i - 1]
-            val dy = smooth[i + w] - smooth[i - w]
-            val lap = abs(2f * smooth[i] - smooth[i - 1] - smooth[i + 1]) +
-                abs(2f * smooth[i] - smooth[i - w] - smooth[i + w])
-            val band = abs(smooth[i] - broad[i])
-            energy[i] = 0.55f * sqrt(dx * dx + dy * dy) + 1.2f * lap + 1.5f * band
-        }
-        val fine = boxBlur(energy, w, h, 3)
-        val context = boxBlur(energy, w, h, 8)
-        for (i in energy.indices) fine[i] = 0.72f * fine[i] + 0.28f * context[i]
-        return fine
-    }
 
     private fun commonCrop(transforms: List<Transform>, w: Int, h: Int): Crop {
         val cx = (w - 1) / 2.0
