@@ -1,6 +1,7 @@
 package com.nothingmacrostack
 
 import android.Manifest
+import android.view.KeyEvent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -62,6 +63,20 @@ private val Muted = Color(0xFF92969E)
 private val DotFont by lazy { FontFamily(Font(com.nothingmacrostack.R.font.dotgothic16)) }
 
 class MainActivity : ComponentActivity() {
+    private var remoteCapture: (() -> Unit)? = null
+    private val shutter = RemoteShutter()
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val capture = remoteCapture
+        val input = event.device
+        if (capture == null || input == null || input.isVirtual ||
+            Build.VERSION.SDK_INT < 29 || !input.isExternal || !hasWindowFocus() ||
+            !shutter.accepts(event.keyCode)) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            shutter.shouldTrigger(event.repeatCount, event.eventTime)) capture()
+        return true
+    }
+
     private var cameraGranted by mutableStateOf(false)
     private var mediaAccessGranted by mutableStateOf(false)
     private val mediaPermissionRequest = registerForActivityResult(
@@ -116,7 +131,7 @@ class MainActivity : ComponentActivity() {
                         val maxFocus = rearReport?.minimumFocusDistance ?: 0f
                         val focusValue = remember(maxFocus) { mutableFloatStateOf(maxFocus) }
                         val previewView = remember(rearReport?.id) { FocusCameraView(this@MainActivity, rearReport?.id ?: "") }
-                        val bracketStatus = remember(rearReport?.id) { mutableStateOf("READY · WAITING FOR CAPTURE") }
+                        val bracketStatus = remember(rearReport?.id) { mutableStateOf("READY · BUTTON OR BLUETOOTH SHUTTER") }
                         var frameCount by remember { mutableIntStateOf(0) }
                         var farFocus by remember(maxFocus) { mutableFloatStateOf(0f) }
 
@@ -214,9 +229,19 @@ class MainActivity : ComponentActivity() {
                                         PresetChip("DETAIL", "40 FRAMES", frameCount == 40, Modifier.weight(1f)) { frameCount = 40 }
                                     }
                                     Spacer(Modifier.height(12.dp))
+                                    val ready = maxFocus > 0f && rearReport != null && focusValue.floatValue > farFocus
+                                    val capture: () -> Unit = {
+                                        previewView.captureFocusBracket(maxFocus, frameCount, farFocus, focusValue.floatValue) {
+                                            msg -> bracketStatus.value = msg.uppercase()
+                                        }
+                                    }
+                                    androidx.compose.runtime.SideEffect { remoteCapture = if (ready) capture else null }
+                                    androidx.compose.runtime.DisposableEffect(Unit) {
+                                        onDispose { remoteCapture = null }
+                                    }
                                     Button(
-                                        onClick = { previewView.captureFocusBracket(maxFocus, frameCount, farFocus, focusValue.floatValue) { msg -> bracketStatus.value = msg.uppercase() } },
-                                        enabled = maxFocus > 0f && rearReport != null && focusValue.floatValue > farFocus,
+                                        onClick = capture,
+                                        enabled = ready,
                                         colors = ButtonDefaults.buttonColors(containerColor = SignalRed, disabledContainerColor = PanelRaised),
                                         shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.fillMaxWidth().height(54.dp)
@@ -299,7 +324,11 @@ class MainActivity : ComponentActivity() {
 private fun BrandHeader() {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(SignalRed), contentAlignment = Alignment.Center) {
-            Text("N", color = Paper, fontFamily = DotFont, fontSize = 20.sp)
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(R.drawable.brand_mark),
+                contentDescription = null,
+                modifier = Modifier.size(34.dp)
+            )
         }
         Spacer(Modifier.width(10.dp))
         Column(verticalArrangement = Arrangement.spacedBy((-3).dp)) {
