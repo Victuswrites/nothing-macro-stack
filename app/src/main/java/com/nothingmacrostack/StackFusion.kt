@@ -261,7 +261,7 @@ object StackFusion {
         var first = 0
         for (y in start until start + count) {
             tile.getPixels(row, 0, width, 0, y - topHalo, width, 1)
-            val py = crop.top + (y + 0.5f) * crop.height / height
+            val py = crop.top + (y + 0.5f) * crop.height / height - 0.5f
             val iy = py.toInt().coerceIn(0, h - 2)
             val fy = (py - iy).coerceIn(0f, 1f)
             val top = iy * w
@@ -421,8 +421,8 @@ object StackFusion {
             // fixed-point iteration, rather than applying the opposite warp twice.
             var x=px; var y=py
             repeat(3) {
-                x=px-field.at(x,y,w,h,field.dx)
-                y=py-field.at(x,y,w,h,field.dy)
+                x=px-field.at(x-0.5,y-0.5,w,h,field.dx)
+                y=py-field.at(x-0.5,y-0.5,w,h,field.dy)
             }
             verts[i]=((x-crop.left)*sx).toFloat()
             verts[i+1]=((y-crop.top)*sy).toFloat()
@@ -620,7 +620,7 @@ object StackFusion {
             val right = w - 1 - left
             val bottom = h - 1 - top
             if (valid(left, top) && valid(right, top) && valid(left, bottom) && valid(right, bottom))
-                return Crop(left, top, right - left, bottom - top)
+                return Crop(left, top, right - left + 1, bottom - top + 1)
         }
         error("No common image area.")
     }
